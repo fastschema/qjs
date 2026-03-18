@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 )
 
@@ -32,6 +33,7 @@ const (
 
 type Option struct {
 	CWD               string
+	FS                fs.FS
 	StartFunctionName string
 	Context           context.Context
 	// Enabling this option significantly increases evaluation time

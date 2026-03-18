@@ -150,9 +150,12 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
 	}
 
-	fsConfig := wazero.
-		NewFSConfig().
-		WithDirMount(runtime.option.CWD, "/")
+	fsConfig := wazero.NewFSConfig()
+	if runtime.option.FS != nil {
+		fsConfig = fsConfig.WithFSMount(runtime.option.FS, "/")
+	} else {
+		fsConfig = fsConfig.WithDirMount(runtime.option.CWD, "/")
+	}
 	if runtime.module, err = runtime.wrt.InstantiateModule(
 		option.Context,
 		localCompiled,
