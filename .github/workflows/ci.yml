@@ -53,6 +53,19 @@ jobs:
           flags: unittests
           slug: fastschema/qjs
 
+  # Use qjs from another module with the oldest supported version of Go.
+  consumer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.22.0'
+          cache-dependency-path: testdata/consumer/go.sum
+      - name: Run
+        run: go run .
+        working-directory: testdata/consumer
+
   # qjs.wasm is committed, so check that it was built from the sources.
   wasm:
     runs-on: ubuntu-22.04
