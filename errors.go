@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"reflect"
 	"runtime/debug"
+	"strings"
 )
 
 var (
-	ErrRType                   = reflect.TypeOf((*error)(nil)).Elem()
+	ErrRType                   = reflect.TypeFor[error]()
 	ErrZeroRValue              = reflect.Zero(ErrRType)
 	ErrCallFuncOnNonObject     = errors.New("cannot call function on non-object")
 	ErrNotAnObject             = errors.New("value is not an object")
@@ -21,12 +22,14 @@ var (
 	ErrInvalidContext          = errors.New("invalid context")
 	ErrNotANumber              = errors.New("js value is not a number")
 	ErrAsyncFuncRequirePromise = errors.New("jsFunctionProxy: async function requires a promise")
+	ErrInvalidProxyCall        = errors.New("jsFunctionProxy: unknown function")
 	ErrEmptyStringToNumber     = errors.New("empty string cannot be converted to number")
 	ErrJsFuncDeallocated       = errors.New("js function context has been deallocated")
 	ErrNotByteArray            = errors.New("invalid TypedArray: buffer is not a byte array")
 	ErrNotArrayBuffer          = errors.New("input is not an ArrayBuffer")
 	ErrMissingBufferProperty   = errors.New("invalid TypedArray: missing buffer property")
 	ErrRuntimeClosed           = errors.New("runtime is closed")
+	ErrRuntimeUnusable         = errors.New("runtime is no longer usable")
 	ErrNilModule               = errors.New("WASM module is nil")
 	ErrNilHandle               = errors.New("handle is nil")
 	ErrChanClosed              = errors.New("channel is closed")
@@ -40,15 +43,15 @@ func combineErrors(errs ...error) error {
 		return nil
 	}
 
-	var errStr string
+	var errStr strings.Builder
 
 	for _, err := range errs {
 		if err != nil {
-			errStr += err.Error() + "\n"
+			errStr.WriteString(err.Error() + "\n")
 		}
 	}
 
-	return errors.New(errStr)
+	return errors.New(errStr.String())
 }
 
 func newMaxLengthExceededErr(request uint, maxLen int64, index int) error {

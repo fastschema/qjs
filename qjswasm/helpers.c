@@ -2,6 +2,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <float.h>
+#include <unistd.h>
 
 #ifdef QJS_DEBUG_RUNTIME_ADDRESS
 /**
@@ -59,43 +60,152 @@ JSValue QJS_ThrowInternalError(JSContext *ctx, const char *fmt)
     return JS_ThrowInternalError(ctx, "%s", fmt);
 }
 
-// int QJS_TimeoutHandler(JSRuntime *rt, void *opaque)
-// {
-//     TimeoutArgs *ts = (TimeoutArgs *)opaque;
-//     time_t timeout = ts->timeout;
-//     time_t start = ts->start;
-//     if (timeout <= 0)
-//     {
-//         return 0;
-//     }
+/*
+ * Execution time limit.
+ *
+ * The limit applies to each call from Go into the runtime. Go clears
+ * exec_deadline_ms before an outermost call, and the first check after that
+ * starts the clock.
+ */
+static uint64_t exec_timeout_ms;
+static uint64_t exec_deadline_ms;
 
-//     time_t now = time(NULL);
-//     if (now - start > timeout)
-//     {
-//         free(ts);
-//         return 1;
-//     }
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
 
-//     return 0;
-// }
+static bool exec_expired(void)
+{
+    if (exec_timeout_ms == 0)
+        return false;
 
-// void SetExecuteTimeout(JSRuntime *rt, time_t timeout)
-// {
-//     TimeoutArgs *ts = malloc(sizeof(TimeoutArgs));
-//     ts->start = time(NULL);
-//     ts->timeout = timeout;
-//     JS_SetInterruptHandler(rt, &QJS_TimeoutHandler, ts);
-// }
+    uint64_t now = monotonic_ms();
+    if (exec_deadline_ms == 0)
+        exec_deadline_ms = now + exec_timeout_ms + 1; // now is rounded down
 
-// int QJS_InterruptHandler(JSRuntime *rt, void *handlerArgs)
-// {
-//     return goInterruptHandler(rt, handlerArgs);
-// }
+    return now >= exec_deadline_ms;
+}
 
-// void SetInterruptHandler(JSRuntime *rt, void *handlerArgs)
-// {
-//     JS_SetInterruptHandler(rt, &QJS_InterruptHandler, handlerArgs);
-// }
+static int exec_interrupt_handler(JSContext *ctx, void *opaque)
+{
+    return exec_expired();
+}
+
+void qjs_set_execution_timeout(JSRuntime *rt, uint64_t timeout_ms)
+{
+    exec_timeout_ms = timeout_ms;
+    if (timeout_ms > 0)
+        JS_SetInterruptHandler(rt, exec_interrupt_handler, NULL);
+}
+
+/* Address of the deadline, so that Go can clear it without an extra call. */
+uint64_t *QJS_ExecDeadline(void)
+{
+    return &exec_deadline_ms;
+}
+
+/* Sleep until the next timer is due. When there is none, sleep only briefly:
+ * Go may settle a promise at any time. */
+static void wait_for_work(int delay_ms)
+{
+    if (delay_ms < 0)
+        delay_ms = 1;
+
+    if (exec_timeout_ms > 0)
+    {
+        uint64_t now = monotonic_ms();
+        uint64_t left = exec_deadline_ms > now ? exec_deadline_ms - now : 0;
+        if ((uint64_t)delay_ms > left)
+            delay_ms = (int)left;
+    }
+
+    if (delay_ms > 0)
+        usleep((useconds_t)delay_ms * 1000);
+}
+
+/* Like js_std_loop, but stops when the execution time limit is reached.
+ * Returns true if an exception is pending. */
+bool qjs_loop(JSContext *ctx)
+{
+    for (;;)
+    {
+        if (exec_expired())
+        {
+            JS_ThrowInternalError(ctx, "interrupted");
+            return true;
+        }
+
+        int delay_ms = js_std_loop_once(ctx);
+        if (delay_ms == -2 || delay_ms == -1)
+            return JS_HasException(ctx);
+        if (delay_ms > 0)
+            wait_for_work(delay_ms);
+    }
+}
+
+/* Like js_std_await, but stops when the execution time limit is reached and
+ * does not keep the CPU busy while it waits. Consumes a promise. */
+JSValue QJS_Await(JSContext *ctx, JSValue obj)
+{
+    for (;;)
+    {
+        JSValue ret;
+
+        switch (JS_PromiseState(ctx, obj))
+        {
+        case JS_PROMISE_FULFILLED:
+            ret = JS_PromiseResult(ctx, obj);
+            JS_FreeValue(ctx, obj);
+            return ret;
+        case JS_PROMISE_REJECTED:
+            ret = JS_Throw(ctx, JS_PromiseResult(ctx, obj));
+            JS_FreeValue(ctx, obj);
+            return ret;
+        case JS_PROMISE_PENDING:
+            break;
+        default:
+            return obj; /* not a promise */
+        }
+
+        if (exec_expired())
+        {
+            JS_FreeValue(ctx, obj);
+            return JS_ThrowInternalError(ctx, "interrupted");
+        }
+
+        int delay_ms = js_std_loop_once(ctx);
+        if (delay_ms == -2)
+            js_std_dump_error(ctx);
+        else if (delay_ms != 0 && JS_PromiseState(ctx, obj) == JS_PROMISE_PENDING)
+            wait_for_work(delay_ms);
+    }
+}
+
+/*
+ * Copies a C string into the same allocation as its packed address (high 32
+ * bits) and length (low 32 bits), and releases the original. A single free()
+ * on the returned pointer releases everything.
+ */
+static uint64_t *pack_cstring(JSContext *ctx, const char *str)
+{
+    if (!str)
+        return NULL;
+
+    size_t len = strlen(str);
+    uint64_t *result = malloc(sizeof(uint64_t) + len + 1);
+    if (result)
+    {
+        char *copy = (char *)(result + 1);
+        memcpy(copy, str, len + 1);
+        *result = ((uint64_t)(uintptr_t)copy << 32) | (uint32_t)len;
+    }
+
+    JS_FreeCString(ctx, str);
+    return result;
+}
 
 // Copied from "quickjs/qjs.c"
 #ifndef countof
@@ -271,7 +381,7 @@ bool QJS_IsException(JSValue val)
 
 bool QJS_IsError(JSContext *ctx, JSValue val)
 {
-    return JS_IsError(ctx, val);
+    return JS_IsError(val);
 }
 
 bool QJS_IsUninitialized(JSValue val)
@@ -349,28 +459,12 @@ bool QJS_IsArray(JSValue v)
 /**
  * Converts a JSValue to a C string and returns a packed uint64_t value
  * containing both the string's memory address (high 32 bits) and length (low 32 bits).
- * NOTE: The caller must free the string memory after use with JS_FreeCString().
+ * NOTE: The caller must free() the returned pointer, which also releases the string.
  * NOTE: This assumes a 32-bit memory model (as in WebAssembly 1.0).
  */
 uint64_t *QJS_ToCString(JSContext *ctx, JSValueConst val)
 {
-    const char *str = JS_ToCString(ctx, val);
-    if (!str)
-    {
-        return NULL;
-    }
-
-    size_t len = strlen(str);
-    uint64_t *result = malloc(sizeof(uint64_t));
-    if (!result)
-    {
-        JS_FreeCString(ctx, str);
-        return NULL; // Allocation failure
-    }
-
-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
-    *result = ((uint64_t)(uintptr_t)str << 32) | (uint32_t)len;
-    return result;
+    return pack_cstring(ctx, JS_ToCString(ctx, val));
 }
 
 int64_t QJS_ToInt64(JSContext *ctx, JSValue val)
@@ -494,26 +588,11 @@ JSValue QJS_NewFloat64(JSContext *ctx, uint64_t bits)
 /**
  * Converts a JSAtom to a C string and returns a packed uint64_t value
  * containing both the string's memory address (high 32 bits) and length (low 32 bits).
- * NOTE: The caller must free the string memory after use.
+ * NOTE: The caller must free() the returned pointer, which also releases the string.
  */
 uint64_t *QJS_AtomToCString(JSContext *ctx, JSAtom atom)
 {
-    const char *str = JS_AtomToCString(ctx, atom);
-    if (!str)
-    {
-        return NULL;
-    }
-
-    size_t len = strlen(str);
-    uint64_t *result = malloc(sizeof(uint64_t));
-    if (!result)
-    {
-        JS_FreeCString(ctx, str);
-        return NULL; // Allocation failure
-    }
-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
-    *result = ((uint64_t)(uintptr_t)str << 32) | (uint32_t)len;
-    return result;
+    return pack_cstring(ctx, JS_AtomToCString(ctx, atom));
 }
 
 // returns a packed uint64_t value containing both the string's memory address (high 32 bits) and length (low 32 bits).
@@ -534,16 +613,22 @@ uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v)
         return NULL;
     }
 
-    uint64_t *packed_result = malloc(sizeof(uint64_t));
+    // Copy the entries next to the packed value, so that a single free() releases
+    // both. The caller owns the atoms.
+    size_t entries_size = size * sizeof(JSPropertyEnum);
+    uint64_t *packed_result = malloc(sizeof(uint64_t) + entries_size);
     if (!packed_result)
     {
-        // Free the property array if allocation fails
-        js_free(ctx, ptr);
+        JS_FreePropertyEnum(ctx, ptr, size);
         return NULL;
     }
 
+    if (entries_size > 0)
+        memcpy(packed_result + 1, ptr, entries_size);
+    js_free(ctx, ptr);
+
     // Pack the pointer and size into the allocated memory
-    *packed_result = ((uint64_t)(uintptr_t)ptr << 32) | (uint32_t)size;
+    *packed_result = ((uint64_t)(uintptr_t)(packed_result + 1) << 32) | (uint32_t)size;
     return packed_result;
 }
 
@@ -582,28 +667,12 @@ uint64_t *QJS_GetArrayBuffer(JSContext *ctx, JSValue obj)
 
 uint64_t *QJS_JSONStringify(JSContext *ctx, JSValue v)
 {
-    JSValue ref = JS_JSONStringify(ctx, v, JS_NewNull(), JS_NewNull());
-    const char *ptr = JS_ToCString(ctx, ref);
-
-    if (!ptr)
-    {
-        JS_FreeValue(ctx, ref);
+    JSValue json = JS_JSONStringify(ctx, v, JS_NULL, JS_NULL);
+    if (JS_IsException(json))
         return NULL;
-    }
 
-    size_t len = strlen(ptr);
-    uint64_t *result = malloc(sizeof(uint64_t));
-    if (!result)
-    {
-        JS_FreeValue(ctx, ref);
-        JS_FreeCString(ctx, ptr);
-        return NULL; // Allocation failure
-    }
-
-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
-    *result = ((uint64_t)(uintptr_t)ptr << 32) | (uint32_t)len;
-    JS_FreeValue(ctx, ref);
-    JS_FreeCString(ctx, ptr);
+    uint64_t *result = pack_cstring(ctx, JS_ToCString(ctx, json));
+    JS_FreeValue(ctx, json);
     return result;
 }
 

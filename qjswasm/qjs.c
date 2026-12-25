@@ -36,8 +36,11 @@ QJSRuntime *New_QJS(
   if (gc_threshold > 0)
     JS_SetGCThreshold(runtime, gc_threshold);
 
-  if (max_stack_size > 0)
-    JS_SetMaxStackSize(runtime, max_stack_size);
+  /* QuickJS must report an overflow before the C stack itself runs out. */
+  if (max_stack_size == 0 || max_stack_size > QJS_WASM_MAX_JS_STACK)
+    max_stack_size = QJS_WASM_MAX_JS_STACK;
+  JS_SetMaxStackSize(runtime, max_stack_size);
+
 
   /* setup the the worker context */
   js_std_set_worker_new_context_func(New_QJSContext);
@@ -70,6 +73,9 @@ QJSRuntime *New_QJS(
     JS_FreeRuntime(runtime);
     return NULL;
   }
+
+  /* Set last, so that the limit does not apply to the setup above. */
+  qjs_set_execution_timeout(runtime, max_execution_time);
 
   qjs->runtime = runtime;
   qjs->context = ctx;

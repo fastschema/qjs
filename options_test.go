@@ -3,6 +3,7 @@ package qjs_test
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"testing"
 	"testing/fstest"
 
@@ -46,6 +47,10 @@ func TestEvalOptions(t *testing.T) {
 		})
 
 		t.Run("deleted_working_directory", func(t *testing.T) {
+			if goruntime.GOOS != "linux" {
+				t.Skip("only Linux can delete the working directory and then fails to resolve it")
+			}
+
 			// Create a temporary directory and change to it
 			tempDir := t.TempDir()
 			subDir := filepath.Join(tempDir, "workdir")

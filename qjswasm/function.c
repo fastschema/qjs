@@ -1,4 +1,5 @@
 #include "qjs.h"
+#include <string.h>
 
 #ifdef __wasm__
 // When compiling for WASM, declare the imported host function.
@@ -15,7 +16,32 @@ JSValue InvokeFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSV
   {
     return JS_ThrowInternalError(ctx, "InvokeFunctionProxy: insufficient arguments");
   }
-  return jsFunctionProxy(ctx, this_val, argc, argv);
+
+  // Go reads the arguments as raw 64-bit values, so pass the two IDs as integers.
+  // An ID is 0, which is never registered, if it is not a number.
+  JSValue stack_args[16];
+  JSValue *args = stack_args;
+  if (argc > (int)(sizeof(stack_args) / sizeof(stack_args[0])))
+  {
+    args = js_malloc(ctx, argc * sizeof(*args));
+    if (!args)
+      return JS_EXCEPTION;
+  }
+
+  memcpy(args, argv, argc * sizeof(*args));
+  for (int i = 0; i < 2; i++)
+  {
+    int64_t id = 0;
+    if (JS_IsNumber(argv[i]))
+      JS_ToInt64(ctx, &id, argv[i]);
+    args[i] = (JSValue)id;
+  }
+
+  JSValue result = jsFunctionProxy(ctx, this_val, argc, args);
+  if (args != stack_args)
+    js_free(ctx, args);
+
+  return result;
 #else
   // For native builds, throw an internal error.
   return JS_ThrowInternalError(ctx, "proxy not implemented");

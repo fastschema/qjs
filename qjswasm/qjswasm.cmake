@@ -52,6 +52,8 @@ set_target_properties(qjswasm PROPERTIES
 
 target_link_options(qjswasm PRIVATE 
     "LINKER:--export=js_std_await"
+    "LINKER:--export=QJS_Await"
+    "LINKER:--export=QJS_ExecDeadline"
     "LINKER:--export=New_QJS"
     "LINKER:--export=New_QJSContext"
     "LINKER:--export=QJS_FreeValue"
@@ -153,6 +155,11 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=malloc"
     "LINKER:--export=free"
     "LINKER:--export=initialize"
+
+    # The C stack is at the start of the memory, so an overflow traps instead of
+    # overwriting data. Keep stack-size in sync with QJS_WASM_STACK_SIZE in qjs.h.
+    "LINKER:--stack-first"
+    "LINKER:-z,stack-size=1310720"
 )
 
 target_compile_options(qjswasm PRIVATE "-fvisibility=default")
@@ -179,6 +186,3 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # enables -flto for clang/wasm-ld
 
 add_compile_options(-O3 -DNDEBUG)
 add_link_options(-O3)
-
-add_link_options("LINKER:--stack-first")
-add_link_options("LINKER:--initial-memory=1310720") # 20 pages

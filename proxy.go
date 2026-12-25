@@ -2,24 +2,39 @@ package qjs
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
 	"sync"
-	"sync/atomic"
 
 	"github.com/tetratelabs/wazero/api"
 )
 
 // ProxyRegistry stores Go functions that can be called from JavaScript.
 // It provides thread-safe registration and retrieval of functions with automatic ID generation.
+//
+// Scripts can pass any ID to Go, so the IDs are random. A script can only use the
+// IDs that it was given.
 type ProxyRegistry struct {
-	nextID  uint64
 	mu      sync.RWMutex
+	ids     *rand.ChaCha8
 	proxies map[uint64]any
+	context *Context
 }
+
+// maxProxyID keeps IDs exact when they are stored in a JavaScript number.
+const maxProxyID = 1<<53 - 1
 
 // NewProxyRegistry creates a new thread-safe proxy registry.
 func NewProxyRegistry() *ProxyRegistry {
+	var seed [32]byte
+	if _, err := cryptorand.Read(seed[:]); err != nil {
+		panic(fmt.Errorf("failed to seed proxy registry: %w", err))
+	}
+
 	return &ProxyRegistry{
+		ids:     rand.NewChaCha8(seed),
 		proxies: make(map[uint64]any),
 	}
 }
@@ -31,12 +46,17 @@ func (r *ProxyRegistry) Register(fn any) uint64 {
 		return 0
 	}
 
-	id := atomic.AddUint64(&r.nextID, 1)
 	r.mu.Lock()
-	r.proxies[id] = fn
-	r.mu.Unlock()
+	defer r.mu.Unlock()
 
-	return id
+	for {
+		id := r.ids.Uint64() & maxProxyID
+		if _, exists := r.proxies[id]; id != 0 && !exists {
+			r.proxies[id] = fn
+
+			return id
+		}
+	}
 }
 
 // Get retrieves a function by its ID.
@@ -123,7 +143,10 @@ func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
 		argc uint32,
 		argv uint32,
 	) (rs uint64) {
-		goFunc, this := getProxyFuncParams(registry, module.Memory(), thisVal, argc, argv)
+		goFunc, this, err := getProxyFuncParams(registry, module.Memory(), thisVal, argc, argv)
+		if err != nil {
+			return registry.context.ThrowError(err).Raw()
+		}
 
 		defer func() {
 			if r := recover(); r != nil {
@@ -166,6 +189,10 @@ func validateAndReturnResult(this *This, result *Value) uint64 {
 	return result.Raw()
 }
 
+// minProxyFuncArgs is the number of arguments before those of the script:
+// function ID, context ID, async flag and promise.
+const minProxyFuncArgs = 4
+
 // getProxyFuncParams extracts and validates parameters for proxy function calls.
 // It parses WASM memory to extract function ID, context, arguments, and async information.
 func getProxyFuncParams(
@@ -174,18 +201,26 @@ func getProxyFuncParams(
 	thisRef uint64,
 	argc uint32,
 	argv uint32,
-) (Function, *This) {
+) (Function, *This, error) {
 	args := readArgsFromWasmMem(mem, argc, argv)
+	if len(args) < minProxyFuncArgs {
+		return nil, nil, ErrInvalidProxyCall
+	}
+
 	functionHandle := args[0]  // The first argument is the function ID
 	jsContextHandle := args[1] // The second argument is the context ID
 	isAsync := args[2]         // The third argument is the async flag
 
 	goFunc, goContext := retrieveGoResources(registry, functionHandle, jsContextHandle)
+	if goFunc == nil || goContext == nil {
+		return nil, nil, ErrInvalidProxyCall
+	}
+
 	promise := extractPromiseIfAsync(goContext, args, isAsync)
 	fnArgs := extractFunctionArguments(goContext, args)
 	this := createThisContext(goContext, thisRef, fnArgs, promise, isAsync)
 
-	return goFunc, this
+	return goFunc, this, nil
 }
 
 // extractPromiseIfAsync extracts the promise handle for async functions.
@@ -201,9 +236,9 @@ func extractPromiseIfAsync(context *Context, args []uint64, isAsync uint64) *Val
 
 // extractFunctionArguments extracts and clones function arguments from WASM memory.
 func extractFunctionArguments(context *Context, args []uint64) []*Value {
-	fnArgs := make([]*Value, len(args)-4)
+	fnArgs := make([]*Value, len(args)-minProxyFuncArgs)
 	for i := range fnArgs {
-		argHandle := args[4+i]
+		argHandle := args[minProxyFuncArgs+i]
 		arg := context.NewValue(NewHandle(context.runtime, argHandle))
 		fnArgs[i] = arg.Clone()
 	}

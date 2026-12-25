@@ -5,8 +5,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"runtime/debug"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -16,12 +16,23 @@ import (
 //go:embed qjs.wasm
 var wasmBytes []byte
 
+// The compiled QuickJS modules and their machine code are shared by all runtimes
+// with the same key. They live as long as the process.
 var (
-	compiledQJSModule   wazero.CompiledModule
-	cachedRuntimeConfig wazero.RuntimeConfig
-	cachedBytesHash     uint64
-	compilationMutex    sync.Mutex
+	compilationMutex  sync.Mutex
+	compilationCaches = map[string]wazero.CompilationCache{}
+	compiledModules   = map[compiledModuleKey]wazero.CompiledModule{}
+
+	// compilePerRuntime is set when wazero can not instantiate a shared module.
+	compilePerRuntime atomic.Bool
 )
+
+// compiledModuleKey identifies a shared module.
+type compiledModuleKey struct {
+	cacheDir           string
+	bytesHash          uint64
+	closeOnContextDone bool
+}
 
 // Runtime wraps a QuickJS WebAssembly runtime with memory management.
 type Runtime struct {
@@ -34,61 +45,99 @@ type Runtime struct {
 	handle   *Handle
 	context  *Context
 	registry *ProxyRegistry
+
+	// cache is only set when the runtime does not use a shared cache.
+	cache wazero.CompilationCache
+
+	// deadlinePtr is the address of the execution deadline in WASM memory.
+	// It is 0 when there is no execution time limit.
+	deadlinePtr uint32
+	// callDepth is the number of calls into the WASM module that are running.
+	callDepth atomic.Int32
+	// failure is the error that made the runtime unusable.
+	failure atomic.Pointer[error]
 }
 
-func createGlobalCompiledModule(
-	ctx context.Context,
-	closeOnContextDone bool,
-	disableBuildCache bool,
-	cacheDir string,
-	quickjsWasmBytes ...[]byte,
-) (err error) {
-	// Protect global compilation state with mutex
+func newCompilationCache(cacheDir string) (wazero.CompilationCache, error) {
+	if cacheDir == "" {
+		return wazero.NewCompilationCache(), nil
+	}
+
+	cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
+	}
+
+	return cache, nil
+}
+
+func newRuntimeConfig(option Option, cache wazero.CompilationCache) wazero.RuntimeConfig {
+	return wazero.
+		NewRuntimeConfig().
+		WithCompilationCache(cache).
+		WithCloseOnContextDone(option.CloseOnContextDone)
+}
+
+func compileModule(ctx context.Context, wrt wazero.Runtime, qjsBytes []byte) (wazero.CompiledModule, error) {
+	compiled, err := wrt.CompileModule(ctx, qjsBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
+	}
+
+	return compiled, nil
+}
+
+// sharedModule returns the compiled QuickJS module and the cache with its machine
+// code. The module is compiled when it is needed for the first time.
+func sharedModule(option Option, qjsBytes []byte) (wazero.CompiledModule, wazero.CompilationCache, error) {
+	key := compiledModuleKey{
+		cacheDir:           option.CacheDir,
+		bytesHash:          hashBytes(qjsBytes),
+		closeOnContextDone: option.CloseOnContextDone,
+	}
+
+	// Runtimes that start at the same time must not all compile the module.
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
 
-	var qjsBytes []byte
-	if len(quickjsWasmBytes) > 0 && len(quickjsWasmBytes[0]) > 0 {
-		qjsBytes = quickjsWasmBytes[0]
-	} else {
-		qjsBytes = wasmBytes
-	}
-
-	// Calculate hash of the bytes to check if we need to recompile
-	currentHash := hashBytes(qjsBytes)
-
-	// Check if we need to compile or recompile
-	if compiledQJSModule == nil || cachedBytesHash != currentHash || disableBuildCache {
-		var cache wazero.CompilationCache
-		if cacheDir == "" {
-			cache = wazero.NewCompilationCache()
-		} else if cache, err = wazero.NewCompilationCacheWithDir(cacheDir); err != nil {
-			return fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
+	cache, ok := compilationCaches[key.cacheDir]
+	if !ok {
+		var err error
+		if cache, err = newCompilationCache(key.cacheDir); err != nil {
+			return nil, nil, err
 		}
 
-		cachedRuntimeConfig = wazero.
-			NewRuntimeConfig().
-			WithCompilationCache(cache).
-			WithCloseOnContextDone(closeOnContextDone)
-		wrt := wazero.NewRuntimeWithConfig(ctx, cachedRuntimeConfig)
-
-		if compiledQJSModule, err = wrt.CompileModule(ctx, qjsBytes); err != nil {
-			return fmt.Errorf("failed to compile qjs module: %w", err)
-		}
-
-		cachedBytesHash = currentHash
+		compilationCaches[key.cacheDir] = cache
 	}
 
-	return nil
+	if compiled, ok := compiledModules[key]; ok {
+		return compiled, cache, nil
+	}
+
+	// This runtime owns the shared module, so it is not closed.
+	wrt := wazero.NewRuntimeWithConfig(option.Context, newRuntimeConfig(option, cache))
+
+	compiled, err := compileModule(option.Context, wrt, qjsBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	compiledModules[key] = compiled
+
+	return compiled, cache, nil
 }
 
 // New creates a QuickJS runtime with optional configuration.
-func New(options ...Option) (runtime *Runtime, err error) {
+func New(options ...Option) (_ *Runtime, err error) {
+	var runtime *Runtime
+
 	defer func() {
-		rerr := AnyToError(recover())
-		if rerr != nil {
-			runtime = nil
+		if rerr := AnyToError(recover()); rerr != nil {
 			err = fmt.Errorf("failed to create QJS runtime: %w", rerr)
+		}
+
+		if err != nil && runtime != nil {
+			runtime.closeWazero()
 		}
 	}()
 
@@ -99,26 +148,35 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to get runtime options: %w", err)
 	}
 
-	if err := createGlobalCompiledModule(
-		option.Context,
-		option.CloseOnContextDone,
-		option.DisableBuildCache,
-		option.CacheDir,
-		option.QuickJSWasmBytes,
-	); err != nil {
-		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
-	}
-
 	runtime = &Runtime{
 		option:   option,
 		context:  &Context{Context: option.Context},
 		registry: proxyRegistry,
 	}
+	proxyRegistry.context = runtime.context
 
-	runtime.wrt = wazero.NewRuntimeWithConfig(
-		option.Context,
-		cachedRuntimeConfig,
+	qjsBytes := wasmBytes
+	if len(option.QuickJSWasmBytes) > 0 {
+		qjsBytes = option.QuickJSWasmBytes
+	}
+
+	var (
+		compiled wazero.CompiledModule
+		cache    wazero.CompilationCache
 	)
+
+	if option.DisableBuildCache {
+		cache, err = newCompilationCache(option.CacheDir)
+		runtime.cache = cache
+	} else {
+		compiled, cache, err = sharedModule(option, qjsBytes)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
+	}
+
+	runtime.wrt = wazero.NewRuntimeWithConfig(option.Context, newRuntimeConfig(option, cache))
 
 	if _, err := wsp1.Instantiate(option.Context, runtime.wrt); err != nil {
 		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
@@ -132,43 +190,8 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
 	}
 
-	// Compile on this runtime rather than reusing the globally compiled
-	// module: CompileModule bakes the compiling Runtime's store-assigned
-	// function type IDs into the CompiledModule, and since wazero v1.12
-	// import resolution compares those numeric IDs (needed for the GC
-	// proposal's concrete ref types) instead of structural signatures.
-	// Instantiating a module compiled on another Runtime therefore fails
-	// with "signature mismatch" on identical-looking signatures. The
-	// machine code is shared through the CompilationCache held in
-	// cachedRuntimeConfig, so this per-runtime compile is a cache hit.
-	qjsBytes := wasmBytes
-	if len(option.QuickJSWasmBytes) > 0 {
-		qjsBytes = option.QuickJSWasmBytes
-	}
-	localCompiled, err := runtime.wrt.CompileModule(option.Context, qjsBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
-	}
-
-	fsConfig := wazero.NewFSConfig()
-	if runtime.option.FS != nil {
-		fsConfig = fsConfig.WithFSMount(runtime.option.FS, "/")
-	} else {
-		fsConfig = fsConfig.WithDirMount(runtime.option.CWD, "/")
-	}
-	if runtime.module, err = runtime.wrt.InstantiateModule(
-		option.Context,
-		localCompiled,
-		wazero.NewModuleConfig().
-			WithStartFunctions(option.StartFunctionName).
-			WithSysWalltime().
-			WithSysNanotime().
-			WithSysNanosleep().
-			WithFSConfig(fsConfig).
-			WithStdout(option.Stdout).
-			WithStderr(option.Stderr),
-	); err != nil {
-		return nil, fmt.Errorf("failed to instantiate module: %w", err)
+	if err := runtime.instantiate(compiled, qjsBytes); err != nil {
+		return nil, err
 	}
 
 	runtime.initializeRuntime()
@@ -189,7 +212,20 @@ func (r *Runtime) FreeQJSRuntime() {
 		}
 	}()
 
-	r.Call("QJS_Free", r.handle.raw)
+	if r.handle == nil || r.handle.raw == 0 {
+		panic(ErrRuntimeClosed)
+	}
+
+	raw := r.handle.raw
+	r.handle.raw = 0
+	r.Call("QJS_Free", raw)
+}
+
+// IsUsable returns false when the runtime is closed or when a call into the WASM
+// module was aborted, for example because its context was done. The state of
+// QuickJS is unknown after that, so such a runtime can only be closed.
+func (r *Runtime) IsUsable() bool {
+	return r != nil && r.handle != nil && r.handle.raw != 0 && r.failure.Load() == nil
 }
 
 // Mem returns the WebAssembly memory interface for this runtime.
@@ -208,25 +244,15 @@ func (r *Runtime) Close() {
 		return
 	}
 
-	// Free QJS runtime handle
-	if r.handle != nil {
+	// Free QJS runtime handle. After a failed call the memory is in an unknown
+	// state, so it is only released as a whole.
+	if r.IsUsable() {
 		r.FreeQJSRuntime()
-		r.handle = nil
 	}
 
-	// Close WASM module
-	if r.module != nil {
-		r.module.Close(r.context)
-		r.module = nil
-	}
+	r.handle = nil
 
-	// Close the wazero runtime too: it owns the WASI and env host modules New
-	// instantiated, which are compiled into the shared compilation cache under
-	// a pointer-derived ID and are only removed when the runtime closes.
-	if r.wrt != nil {
-		_ = r.wrt.Close(context.Background())
-		r.wrt = nil
-	}
+	r.closeWazero()
 
 	// Clear references
 	if r.context != nil {
@@ -269,16 +295,22 @@ func (r *Runtime) Call(name string, args ...uint64) *Handle {
 	return NewHandle(r, r.call(name, args...))
 }
 
-// CallUnPack calls a WebAssembly function and unpacks the returned pointer.
+// CallUnPack calls a WebAssembly function, unpacks the returned pointer and
+// releases it. It must not be used when the pointer also owns the data.
 func (r *Runtime) CallUnPack(name string, args ...uint64) (uint32, uint32) {
-	return r.mem.UnpackPtr(r.Call(name, args...).raw)
+	result := r.Call(name, args...)
+	defer result.Free()
+
+	return r.mem.UnpackPtr(result.raw)
 }
 
 // Malloc allocates memory in the WebAssembly linear memory and return a pointer to it.
 func (r *Runtime) Malloc(size uint64) uint64 {
+	r.panicIfFailed()
+
 	ptrs, err := r.malloc.Call(r.context, size)
 	if err != nil {
-		panic(fmt.Errorf("failed to allocate memory: %w", err))
+		panic(r.fail("failed to allocate memory", err))
 	}
 
 	return ptrs[0]
@@ -286,13 +318,23 @@ func (r *Runtime) Malloc(size uint64) uint64 {
 
 // FreeHandle releases memory allocated in WebAssembly linear memory.
 func (r *Runtime) FreeHandle(ptr uint64) {
+	// The whole memory is released when a failed runtime is closed.
+	if r.failure.Load() != nil {
+		return
+	}
+
 	if _, err := r.free.Call(r.context, ptr); err != nil {
-		panic(fmt.Errorf("failed to free memory: %w", err))
+		panic(r.fail("failed to free memory", err))
 	}
 }
 
 // FreeJsValue frees a JavaScript value in the QuickJS runtime.
 func (r *Runtime) FreeJsValue(val uint64) {
+	// The whole memory is released when a failed runtime is closed.
+	if r.failure.Load() != nil {
+		return
+	}
+
 	r.Call("QJS_FreeValue", r.context.Raw(), val)
 }
 
@@ -321,6 +363,55 @@ func (r *Runtime) NewStringHandle(v string) *Handle {
 	return NewHandle(r, ptr)
 }
 
+// closeWazero closes the wazero runtime. It owns the QuickJS module and the host
+// modules. wazero caches host modules under a pointer-derived ID, so they stay in
+// the shared compilation cache until their runtime is closed.
+func (r *Runtime) closeWazero() {
+	ctx := context.WithoutCancel(r.option.Context)
+
+	if r.wrt != nil {
+		_ = r.wrt.Close(ctx)
+		r.wrt = nil
+		r.module = nil
+	}
+
+	if r.cache != nil {
+		_ = r.cache.Close(ctx)
+		r.cache = nil
+	}
+}
+
+// instantiate creates the QuickJS module instance.
+//
+// A compiled module holds function type IDs of the wazero runtime that compiled
+// it. wazero v1.12.0 compares them with the IDs of the instantiating runtime and
+// rejects the shared module. The module is then compiled again, which is slower
+// but still uses the cached machine code.
+func (r *Runtime) instantiate(shared wazero.CompiledModule, qjsBytes []byte) (err error) {
+	ctx, config := r.option.Context, r.option.moduleConfig()
+
+	if shared != nil && !compilePerRuntime.Load() {
+		if r.module, err = r.wrt.InstantiateModule(ctx, shared, config); err == nil {
+			return nil
+		}
+	}
+
+	compiled, err := compileModule(ctx, r.wrt, qjsBytes)
+	if err != nil {
+		return fmt.Errorf("failed to create global compiled module: %w", err)
+	}
+
+	if r.module, err = r.wrt.InstantiateModule(ctx, compiled, config); err != nil {
+		return fmt.Errorf("failed to instantiate module: %w", err)
+	}
+
+	if shared != nil {
+		compilePerRuntime.Store(true)
+	}
+
+	return nil
+}
+
 // initializeRuntime sets up the runtime components after module instantiation.
 func (r *Runtime) initializeRuntime() {
 	r.malloc = r.module.ExportedFunction("malloc")
@@ -336,6 +427,48 @@ func (r *Runtime) initializeRuntime() {
 
 	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
 	r.context.runtime = r
+
+	if r.option.MaxExecutionTime > 0 {
+		r.deadlinePtr = uint32(r.call("QJS_ExecDeadline"))
+	}
+}
+
+// fail marks the runtime as unusable and returns the error for the failed call.
+func (r *Runtime) fail(message string, cause error) error {
+	err := fmt.Errorf("%w: %s: %w", ErrRuntimeUnusable, message, cause)
+	if ctxErr := r.option.Context.Err(); ctxErr != nil {
+		err = fmt.Errorf("%w (%w)", err, ctxErr)
+	}
+
+	r.failure.CompareAndSwap(nil, &err)
+
+	return err
+}
+
+func (r *Runtime) panicIfFailed() {
+	if failure := r.failure.Load(); failure != nil {
+		panic(*failure)
+	}
+}
+
+// recoverFailure turns the panic of a failed WASM call into an error.
+// Other panics are passed on.
+func recoverFailure(value **Value, err *error) {
+	switch r := recover().(type) {
+	case nil:
+	case error:
+		if !errors.Is(r, ErrRuntimeUnusable) {
+			panic(r)
+		}
+
+		if value != nil {
+			*value = nil
+		}
+
+		*err = r
+	default:
+		panic(r)
+	}
 }
 
 func (r *Runtime) call(name string, args ...uint64) uint64 {
@@ -344,10 +477,17 @@ func (r *Runtime) call(name string, args ...uint64) uint64 {
 		panic(fmt.Errorf("WASM function %s not found", name))
 	}
 
+	r.panicIfFailed()
+
+	// The execution time limit applies to the outermost call.
+	if r.callDepth.Add(1) == 1 && r.deadlinePtr != 0 {
+		r.mem.mem.WriteUint64Le(r.deadlinePtr, 0)
+	}
+	defer r.callDepth.Add(-1)
+
 	results, err := fn.Call(r.context, args...)
 	if err != nil {
-		stack := debug.Stack()
-		panic(fmt.Errorf("failed to call %s: %w\nstack: %s", name, err, stack))
+		panic(r.fail("failed to call "+name, err))
 	}
 
 	if len(results) == 0 {
@@ -410,16 +550,20 @@ func (p *Pool) Get() (*Runtime, error) {
 }
 
 // Put returns the runtime back to the pool for reuse.
-// If the pool is full, the runtime is closed to prevent resource leaks.
+// If the pool is full or the runtime is not usable anymore, the runtime is closed.
 func (p *Pool) Put(rt *Runtime) {
 	if rt == nil {
 		return
 	}
 
-	// Update stack top before returning to pool
-	if rt.handle != nil {
-		rt.Call("QJS_UpdateStackTop", rt.handle.raw)
+	if !rt.IsUsable() {
+		rt.Close()
+
+		return
 	}
+
+	// Update stack top before returning to pool
+	rt.Call("QJS_UpdateStackTop", rt.handle.raw)
 
 	select {
 	case p.pools <- rt:
