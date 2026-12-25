@@ -466,3 +466,18 @@ func TestLimitsOfConvertedValues(t *testing.T) {
 		value.Free()
 	}
 }
+
+// A failed send must not affect the next one.
+func TestChannelSendAfterFailure(t *testing.T) {
+	_, ctx := startRuntime(t)
+
+	channel := make(chan int, 1)
+	value, err := qjs.ToJsValue(ctx, channel)
+	require.NoError(t, err)
+	ctx.Global().SetPropertyStr("channel", value)
+
+	assert.Equal(t, "failed", evalString(t, ctx, "channel.send(1); try { channel.send(2); 'sent' } catch { 'failed' }"))
+	assert.Equal(t, 1, <-channel)
+	assert.Equal(t, "sent", evalString(t, ctx, "channel.send(3); 'sent'"))
+	assert.Equal(t, 3, <-channel)
+}

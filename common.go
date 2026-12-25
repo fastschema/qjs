@@ -932,7 +932,6 @@ func ChannelToJSObjectValue(
 
 // CreateChannelSendFunc creates 'func(T) error' for sending T to a channel.
 func CreateChannelSendFunc(chanRValue reflect.Value) any {
-	errValue := ErrZeroRValue
 	chanElemRType := chanRValue.Type().Elem()
 	funcRType := reflect.FuncOf(
 		[]reflect.Type{chanElemRType}, // params
@@ -949,13 +948,13 @@ func CreateChannelSendFunc(chanRValue reflect.Value) any {
 
 		// Default case was chosen - send would block
 		if chosen == 1 {
-			errValue = reflect.ValueOf(ErrChanSend)
+			return []reflect.Value{reflect.ValueOf(ErrChanSend)}
 		}
 
-		return []reflect.Value{errValue}
+		// Successful send
+		return []reflect.Value{ErrZeroRValue}
 	})
 
-	// Successful send
 	return fn.Interface()
 }
 
