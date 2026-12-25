@@ -2,6 +2,7 @@ package qjs
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -59,21 +60,6 @@ var (
 		reflect.Uint64:  {0, math.MaxUint64},
 		reflect.Float32: {-math.MaxFloat32, math.MaxFloat32},
 		reflect.Float64: {-math.MaxFloat64, math.MaxFloat64},
-	}
-
-	// TypedArray types for validation.
-	typedArrayTypes = []string{
-		"Uint8Array",
-		"Int8Array",
-		"Uint16Array",
-		"Int16Array",
-		"Uint32Array",
-		"Int32Array",
-		"Float32Array",
-		"Float64Array",
-		"BigInt64Array",
-		"BigUint64Array",
-		"DataView",
 	}
 )
 
@@ -149,40 +135,43 @@ func (fm *FieldMapper) processFields(
 	seen map[string]bool,
 	fieldMap map[string]FieldPath,
 ) {
+	embedded := []int{}
+
+	// The fields of the struct hide those of its embedded structs.
 	for i := range structType.NumField() {
 		field := structType.Field(i)
-		fieldIndices := append(append([]int{}, indexPrefix...), i)
+		if field.Anonymous {
+			embedded = append(embedded, i)
 
-		// Handle non-embedded fields
-		if !field.Anonymous {
-			if !field.IsExported() {
+			if !field.IsExported() || isGoStruct(field.Type) {
 				continue
 			}
+		}
 
-			fieldName := fm.getJSONFieldName(field)
-			if fieldName == "" { // Skip fields marked with json:"-"
-				continue
-			}
+		fieldName := fm.getJSONFieldName(field)
+		if field.Anonymous {
+			fieldName = field.Name
+		}
 
-			// Respect Go's field promotion: shallowest field wins
-			if !seen[fieldName] {
-				fieldMap[fieldName] = FieldPath{indices: fieldIndices, field: field}
-				seen[fieldName] = true
-			}
-
+		if !field.IsExported() || fieldName == "" || seen[fieldName] {
 			continue
 		}
 
-		// Handle embedded fields
-		fieldType := field.Type
+		fieldMap[fieldName] = FieldPath{indices: append(slices.Clone(indexPrefix), i), field: field}
+		seen[fieldName] = true
+	}
+
+	for _, i := range embedded {
+		fieldType := structType.Field(i).Type
+		if !isGoStruct(fieldType) {
+			continue
+		}
+
 		if fieldType.Kind() == reflect.Pointer {
 			fieldType = fieldType.Elem()
 		}
 
-		if fieldType.Kind() == reflect.Struct {
-			// Process fields from embedded struct
-			fm.processFields(fieldType, fieldIndices, seen, fieldMap)
-		}
+		fm.processFields(fieldType, append(slices.Clone(indexPrefix), i), seen, fieldMap)
 	}
 }
 
@@ -212,6 +201,12 @@ func getFieldMap(structType reflect.Type) map[string]FieldPath {
 // Tracker tracks objects during Go-JS conversion to detect circular references.
 type Tracker[T uintptr | uint64] struct {
 	processing map[T]bool
+	// depth is the number of nested values that are being converted.
+	depth int
+	// retries is the number of values that did not match their original type.
+	retries int
+	// failed is true when a value can not be converted to any type.
+	failed bool
 }
 
 // NewTracker creates a new conversion context for tracking circular references.
@@ -349,7 +344,18 @@ func (ac *JsArrayToGoConverter[T]) Convert() (T, error) {
 		return zero, newJsToGoErr(ac.input, err, "Array")
 	}
 
+	var ct CircularTracker[uint64]
+	defer ct.cleanup()
+
+	if err := ct.trackValue(ac.tracker, ac.input); err != nil {
+		return zero, err
+	}
+
 	jsLen := jsArray.Len()
+	if jsLen > maxArrayLen {
+		return zero, newMaxLengthExceededErr(uint(jsLen), maxArrayLen, 0)
+	}
+
 	if ac.targetType == nil || ac.targetType.Kind() == reflect.Interface {
 		return ac.convertToInterface(jsArray, jsLen)
 	}
@@ -365,16 +371,14 @@ func (ac *JsArrayToGoConverter[T]) Convert() (T, error) {
 }
 
 func (ac *JsArrayToGoConverter[T]) convertToInterface(jsArray *Array, jsLen int64) (T, error) {
-	result := make([]any, 0, jsLen)
+	result := make([]any, 0, min(jsLen, maxArrayPrealloc))
 
 	for i := range jsLen {
 		jsElem := jsArray.Get(i)
 
 		goElem, convErr := toGoValue[any](ac.tracker, jsElem)
 
-		if !jsElem.IsFunction() {
-			jsElem.Free()
-		}
+		jsElem.Free()
 
 		if convErr != nil {
 			return ac.sample, newJsToGoErr(
@@ -394,16 +398,14 @@ func (ac *JsArrayToGoConverter[T]) convertToInterface(jsArray *Array, jsLen int6
 
 func (ac *JsArrayToGoConverter[T]) convertToSlice(jsArray *Array, jsLen int64) (T, error) {
 	elemType := ac.targetType.Elem()
-	sliceValue := reflect.MakeSlice(ac.targetType, 0, int(jsLen))
+	sliceValue := reflect.MakeSlice(ac.targetType, 0, int(min(jsLen, maxArrayPrealloc)))
 
 	for i := range jsLen {
 		jsElem := jsArray.Get(i)
 		elemSample := reflect.New(elemType).Elem().Interface()
 		goElem, convErr := toGoValue(ac.tracker, jsElem, elemSample)
 
-		if !jsElem.IsFunction() {
-			jsElem.Free()
-		}
+		jsElem.Free()
 
 		if convErr != nil {
 			return ac.sample, newJsToGoErr(
@@ -413,7 +415,11 @@ func (ac *JsArrayToGoConverter[T]) convertToSlice(jsArray *Array, jsLen int64) (
 			)
 		}
 
-		elemValue := ac.convertElementValue(goElem, elemType)
+		elemValue, convErr := reflectAs(goElem, elemType)
+		if convErr != nil {
+			return ac.sample, convErr
+		}
+
 		sliceValue = reflect.Append(sliceValue, elemValue)
 	}
 
@@ -436,9 +442,7 @@ func (ac *JsArrayToGoConverter[T]) convertToArray(jsArray *Array, jsLen int64) (
 		elemSample := reflect.New(elemType).Elem().Interface()
 		goElem, convErr := toGoValue(ac.tracker, jsElem, elemSample)
 
-		if !jsElem.IsFunction() {
-			jsElem.Free()
-		}
+		jsElem.Free()
 
 		if convErr != nil {
 			return ac.sample, newJsToGoErr(
@@ -448,21 +452,17 @@ func (ac *JsArrayToGoConverter[T]) convertToArray(jsArray *Array, jsLen int64) (
 			)
 		}
 
-		elemValue := ac.convertElementValue(goElem, elemType)
+		elemValue, convErr := reflectAs(goElem, elemType)
+		if convErr != nil {
+			return ac.sample, convErr
+		}
+
 		goArrayValue.Index(int(i)).Set(elemValue)
 	}
 
 	arrayT, _ := goArrayValue.Interface().(T)
 
 	return arrayT, nil
-}
-
-func (ac *JsArrayToGoConverter[T]) convertElementValue(goElem any, elemType reflect.Type) reflect.Value {
-	if goElem == nil {
-		return reflect.Zero(elemType)
-	}
-
-	return reflect.ValueOf(goElem)
 }
 
 func (ac *JsArrayToGoConverter[T]) convertViaJSON(jsArray *Array) (T, error) {
@@ -555,11 +555,17 @@ func NumericBoundsCheck(floatVal float64, targetKind reflect.Kind) error {
 
 // IsTypedArray returns true if the input is TypedArray or DataView.
 func IsTypedArray(input *Value) bool {
-	return slices.ContainsFunc(typedArrayTypes, input.IsGlobalInstanceOf)
+	kind := input.kind()
+
+	return kind == kindTypedArray || kind == kindDataView
 }
 
 // processTempValue validates if temp is a valid result for the given T type.
 func processTempValue[T any](prefix string, temp any, err error, samples ...T) (v T, _ error) {
+	if errors.Is(err, errTooDeep) {
+		return v, errTooDeep
+	}
+
 	if err != nil {
 		return v, fmt.Errorf("[%s] %w", prefix, err)
 	}
@@ -579,6 +585,16 @@ func processTempValue[T any](prefix string, temp any, err error, samples ...T) (
 	}
 
 	tempRType := reflect.TypeOf(temp)
+
+	switch {
+	case tempRType == nil && isNilable(sampleRType):
+		temp = reflect.Zero(sampleRType).Interface()
+		tempRType = sampleRType
+	case tempRType != nil && sampleRType.Kind() == reflect.Pointer && sampleRType.Elem() == tempRType:
+		temp = pointerTo(reflect.ValueOf(temp)).Interface()
+		tempRType = sampleRType
+	}
+
 	if tempRType != sampleRType {
 		tempRValue := reflect.ValueOf(temp)
 		if tempRValue.IsValid() && tempRValue.Type().ConvertibleTo(sampleRType) {

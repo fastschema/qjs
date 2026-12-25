@@ -26,7 +26,7 @@ static uint8_t *detect_buf(JSContext *ctx, QJSEvalOptions *opts, size_t *buf_len
     // and set the buffer length
     if (opts->buf)
     {
-        *buf_len = strlen(opts->buf);
+        *buf_len = opts->buf_len;
         if (!opts->filename || opts->filename[0] == '\0')
             opts->filename = "<input>";
 
@@ -290,6 +290,11 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
     bool is_compile_only = (opts.eval_flags & JS_EVAL_FLAG_COMPILE_ONLY) > 0;
     JSValue result;
 
+    /* An exception that an earlier call left behind has nothing to do with this
+     * script. In a Go function it belongs to the script that called the function. */
+    if (qjs_host_depth == 0)
+        qjs_drop_exception(ctx);
+
     // compile_only always uses qjs_eval_global
     if (!is_module || is_compile_only)
         result = load_buf(ctx, opts, opts.eval_flags, !is_compile_only);
@@ -297,14 +302,17 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
         result = qjs_eval_module(ctx, opts);
 
     if (JS_IsException(result))
-        return JS_Throw(ctx, JS_GetException(ctx));
+        return result;
 
     if (JS_IsPromise(result))
         result = QJS_Await(ctx, result);
 
     qjs_loop(ctx);
     if (JS_HasException(ctx))
-        return JS_Throw(ctx, JS_GetException(ctx));
+    {
+        JS_FreeValue(ctx, result);
+        return JS_EXCEPTION;
+    }
 
     // If the eval is ran in GLOBAL mode with flag JS_EVAL_FLAG_ASYNC
     // The result will be an object of: { value: <result> }
@@ -394,7 +402,7 @@ uint64_t *QJS_Compile2(JSContext *ctx, QJSEvalOptions opts)
     return result;
 }
 
-QJSEvalOptions *QJS_CreateEvalOption(void *buf, uint8_t *bytecode_buf, size_t bytecode_len, char *filename, int eval_flags)
+QJSEvalOptions *QJS_CreateEvalOption(void *buf, size_t buf_len, uint8_t *bytecode_buf, size_t bytecode_len, char *filename, int eval_flags)
 {
     QJSEvalOptions *opts = (QJSEvalOptions *)malloc(sizeof(QJSEvalOptions));
     if (opts == NULL)
@@ -404,6 +412,7 @@ QJSEvalOptions *QJS_CreateEvalOption(void *buf, uint8_t *bytecode_buf, size_t by
     }
 
     opts->buf = buf;
+    opts->buf_len = buf_len;
     opts->bytecode_buf = bytecode_buf;
     opts->bytecode_len = bytecode_len;
     opts->filename = filename;

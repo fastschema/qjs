@@ -3,6 +3,8 @@ package qjs
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 	"sync/atomic"
 )
 
@@ -15,16 +17,58 @@ type Handle struct {
 	freed   int32 // atomic flag to prevent double-free
 }
 
+// unreachableValues collects values that the garbage collector found. They are freed
+// later, because only one goroutine at a time can use the WASM instance.
+type unreachableValues struct {
+	mu     sync.Mutex
+	raws   []uint64
+	exists atomic.Bool
+}
+
+func (u *unreachableValues) add(raw uint64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	u.raws = append(u.raws, raw)
+	u.exists.Store(true)
+}
+
+func (u *unreachableValues) take() []uint64 {
+	if !u.exists.Load() {
+		return nil
+	}
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	raws := u.raws
+	u.raws = nil
+	u.exists.Store(false)
+
+	return raws
+}
+
+// freeUnreachableHeld frees the values that the garbage collector found.
+func (r *Runtime) freeUnreachableHeld() {
+	if r.failure.Load() != nil {
+		return
+	}
+
+	for _, raw := range r.unreachable.take() {
+		r.exec("QJS_FreeValue", r.context.handle.raw, raw)
+	}
+}
+
 // NewHandle creates a new Handle wrapping the given pointer value.
 // The handle maintains a reference to the runtime for proper memory management.
-func NewHandle(runtime *Runtime, ptr uint64) *Handle {
-	if runtime == nil {
+func NewHandle(r *Runtime, ptr uint64) *Handle {
+	if r == nil {
 		panic("handle: runtime cannot be nil")
 	}
 
 	return &Handle{
 		raw:     ptr,
-		runtime: runtime,
+		runtime: r,
 		freed:   0,
 	}
 }
@@ -220,4 +264,27 @@ func (h *Handle) Bytes() []byte {
 	copy(result, data)
 
 	return result
+}
+
+// disown is called when QuickJS takes ownership of the value.
+func (h *Handle) disown() {
+	if h != nil && isRefCounted(h.raw) {
+		runtime.SetFinalizer(h, nil)
+	}
+}
+
+// newManagedHandle creates a handle for a JavaScript value that is freed when the
+// handle is unreachable, unless disown or Value.Free was called before.
+func newManagedHandle(r *Runtime, raw uint64) *Handle {
+	handle := NewHandle(r, raw)
+
+	if isRefCounted(raw) {
+		runtime.SetFinalizer(handle, func(h *Handle) {
+			if h.raw != 0 && h.runtime.failure.Load() == nil {
+				h.runtime.unreachable.add(h.raw)
+			}
+		})
+	}
+
+	return handle
 }

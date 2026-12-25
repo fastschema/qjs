@@ -9,23 +9,41 @@ import (
 )
 
 // ToJsValue converts any Go value to a QuickJS value.
-func ToJsValue(c *Context, v any) (*Value, error) {
-	jsVal, err := NewTracker[uintptr]().toJsValue(c, v)
+//
+// When a script returns the value and ToGoValue converts it, Go receives the current
+// content, including the changes of the script. Structs with exported methods,
+// errors, channels and functions are different: Go receives the original value.
+func ToJsValue(c *Context, v any) (value *Value, err error) {
+	defer recoverFailure(&value, &err)
+
+	jsVal, err := NewTracker[uintptr]().toJsValue(c, v, nil)
 	if err != nil {
 		return nil, fmt.Errorf("[ToJSValue] %w", err)
-	}
-
-	if !jsVal.IsNull() && jsVal.IsObject() {
-		goValueType := reflect.TypeOf(v).String()
-		jsVal.SetPropertyStr("__go_type", c.NewString(goValueType))
-		jsVal.SetPropertyStr("__registry_id", c.NewInt64(int64(c.runtime.registry.Register(v))))
 	}
 
 	return jsVal, nil
 }
 
 // toJsValue converts any Go value to a QuickJS Value using the conversion context.
-func (tracker *Tracker[T]) toJsValue(c *Context, v any) (*Value, error) {
+// The static type is the type of the struct field or of the element that contains
+// the value, or nil.
+func (tracker *Tracker[T]) toJsValue(c *Context, v any, static reflect.Type) (*Value, error) {
+	if err := tracker.enter(); err != nil {
+		return nil, err
+	}
+	defer tracker.leave()
+
+	value, err := tracker.convertGoValue(c, v)
+	if err != nil {
+		return nil, err
+	}
+
+	attachGoValue(c, value, v, static)
+
+	return value, nil
+}
+
+func (tracker *Tracker[T]) convertGoValue(c *Context, v any) (*Value, error) {
 	if v == nil {
 		return c.NewNull(), nil
 	}
@@ -53,8 +71,6 @@ func (tracker *Tracker[T]) GoStructToJs(
 	rval reflect.Value,
 ) (*Value, error) {
 	return withJSObject(c, func(obj *Value) error {
-		// obj.SetPropertyStr("__go_type", c.NewString(GetGoTypeName(rtype)))
-
 		// Determine the struct type and value for field processing:
 		// - pointer to struct: dereference for field processing.
 		// - direct struct: use as-is.
@@ -108,7 +124,7 @@ func (tracker *Tracker[T]) GoMapToJs(
 				keyStr = fmt.Sprintf("%v", key.Interface())
 			}
 
-			jsValue, err := tracker.toJsValue(c, value.Interface())
+			jsValue, err := tracker.toJsValue(c, value.Interface(), rval.Type().Elem())
 			if err != nil {
 				return newGoToJsErr("map key: "+keyStr, err)
 			}
@@ -273,10 +289,7 @@ func (tracker *Tracker[T]) convertReflectValue(c *Context, v any) (*Value, error
 		}
 
 		// Track pointer address for circular reference detection.
-		var addr any = (rval.Pointer())
-
-		addrT, _ := addr.(T)
-		if err := ct.trackPtr(tracker, addrT); err != nil {
+		if err := ct.trackPtr(tracker, T(rval.Pointer())); err != nil {
 			return nil, newGoToJsErr(GetGoTypeName(reflect.TypeOf(v)), err, "recursive pointer")
 		}
 
@@ -287,7 +300,7 @@ func (tracker *Tracker[T]) convertReflectValue(c *Context, v any) (*Value, error
 			return tracker.GoStructToJs(c, rtype, rval)
 		}
 
-		return tracker.toJsValue(c, rval.Elem().Interface())
+		return tracker.convertGoValue(c, rval.Elem().Interface())
 	}
 
 	switch rtype.Kind() {
@@ -433,7 +446,7 @@ func (tracker *Tracker[T]) addEmbeddedPrimitive(
 		return nil
 	}
 
-	prop, err := tracker.toJsValue(c, fieldValue.Interface())
+	prop, err := tracker.toJsValue(c, fieldValue.Interface(), fieldValue.Type())
 	obj.SetPropertyStr(fieldName, prop)
 
 	return err
@@ -458,7 +471,7 @@ func (tracker *Tracker[T]) processRegularFields(
 			continue
 		}
 
-		prop, err := tracker.toJsValue(c, rval.Field(i).Interface())
+		prop, err := tracker.toJsValue(c, rval.Field(i).Interface(), field.Type)
 		if err != nil {
 			return err
 		}
@@ -523,7 +536,7 @@ func (tracker *Tracker[T]) arrayLikeToJS(
 	for i := range rval.Len() {
 		elem := rval.Index(i)
 
-		jsElem, err := tracker.toJsValue(c, elem.Interface())
+		jsElem, err := tracker.toJsValue(c, elem.Interface(), rval.Type().Elem())
 		if err != nil {
 			arr.Free()
 

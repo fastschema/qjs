@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/sys"
 )
 
 const (
@@ -69,6 +70,7 @@ type EvalOption struct {
 	c           *Context
 	file        string
 	code        string
+	hasCode     bool
 	bytecode    []byte
 	bytecodeLen int
 	flags       uint64
@@ -103,6 +105,7 @@ func createEvalOption(c *Context, file string, flags ...EvalOptionFunc) *EvalOpt
 func Code(code string) EvalOptionFunc {
 	return func(o *EvalOption) {
 		o.code = code
+		o.hasCode = true
 	}
 }
 
@@ -192,7 +195,7 @@ func (o *EvalOption) Handle() (handle uint64) {
 	byteCodeHandle := uint64(0)
 	o.fileValue = o.c.NewStringHandle(o.file)
 
-	if o.code != "" {
+	if o.hasCode {
 		o.codeValue = o.c.NewStringHandle(o.code)
 		codeHandle = o.codeValue.Raw()
 	}
@@ -206,6 +209,7 @@ func (o *EvalOption) Handle() (handle uint64) {
 	o.optionHandle = o.c.runtime.Call(
 		"QJS_CreateEvalOption",
 		codeHandle,
+		uint64(len(o.code)),
 		byteCodeHandle,
 		uint64(o.bytecodeLen),
 		o.fileValue.Raw(),
@@ -227,12 +231,12 @@ func (o *EvalOption) Free() {
 }
 
 // moduleConfig returns the wazero configuration for the QuickJS module.
-func (o Option) moduleConfig() wazero.ModuleConfig {
+func (o Option) moduleConfig(sleep sys.Nanosleep) wazero.ModuleConfig {
 	config := wazero.NewModuleConfig().
 		WithStartFunctions(o.StartFunctionName).
 		WithSysWalltime().
 		WithSysNanotime().
-		WithSysNanosleep().
+		WithNanosleep(sleep).
 		WithStdout(o.Stdout).
 		WithStderr(o.Stderr)
 

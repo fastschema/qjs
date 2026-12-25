@@ -38,6 +38,7 @@ int JS_DeletePropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx, int fl
 typedef struct QJSEvalOptions
 {
   const void *buf;
+  size_t buf_len;
   const uint8_t *bytecode_buf;
   size_t bytecode_len;
   const char *filename;
@@ -74,7 +75,39 @@ JSValue InvokeAsyncFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc
 // JSValue goFunctionProxy(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv);
 // JSValue goAsyncFunctionProxy(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv);
 
-JSValue jsFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+/*
+ * Functions of the host. Other goroutines can use the runtime while
+ * jsFunctionProxy or jsWait runs.
+ */
+#define QJS_IMPORT(name) __attribute__((import_module("env"), import_name(name)))
+
+/* Calls a Go function. Go owns the promise and the arguments, and this_val if the
+ * function is async. */
+QJS_IMPORT("jsFunctionProxy") extern JSValue jsFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+/* Waits for the given time, or until another goroutine has used the runtime. */
+QJS_IMPORT("jsWait") extern void jsWait(uint32_t ms);
+/* Tells Go that no script can use the Go value with this ID any more. */
+QJS_IMPORT("jsReleaseGoValue") extern void jsReleaseGoValue(uint64_t id);
+
+/* The number of Go functions that are running. */
+extern int qjs_host_depth;
+
+void qjs_drop_exception(JSContext *ctx);
+int qjs_init_go_values(JSContext *ctx);
+void qjs_free_go_values(JSContext *ctx);
+void qjs_free_function_factories(JSContext *ctx);
+bool qjs_is_go_value_atom(JSAtom atom);
+bool qjs_is_proxy_value(JSContext *ctx, JSValueConst obj);
+JSValue qjs_new_go_value(JSContext *ctx, uint64_t id);
+uint64_t qjs_go_value_id(JSValueConst ref);
+int qjs_attach_go_value(JSContext *ctx, JSValueConst obj, JSValue ref);
+int QJS_AttachGoValue(JSContext *ctx, JSValue obj, uint64_t id);
+uint64_t QJS_GetGoValueID(JSContext *ctx, JSValue obj);
+int QJS_GetKind(JSContext *ctx, JSValue v);
+uint64_t *QJS_ToDisplayString(JSContext *ctx, JSValueConst val);
+JSValue QJS_NewStringLen(JSContext *ctx, const char *str, size_t len);
+JSValue QJS_GetPropertyStrLen(JSContext *ctx, JSValue this_obj, const char *name, size_t len);
+int QJS_SetPropertyStrLen(JSContext *ctx, JSValue this_obj, const char *name, size_t len, JSValue val);
 #ifdef QJS_DEBUG_RUNTIME_ADDRESS
 void randomize_address_space(void);
 #endif
@@ -94,7 +127,7 @@ JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts);
 JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts);
 unsigned char *QJS_Compile(JSContext *c, QJSEvalOptions opts, size_t *outSize);
 uint64_t *QJS_Compile2(JSContext *ctx, QJSEvalOptions opts);
-QJSEvalOptions *QJS_CreateEvalOption(void *buf, uint8_t *bytecode_buf, size_t bytecode_len, char *filename, int eval_flags);
+QJSEvalOptions *QJS_CreateEvalOption(void *buf, size_t buf_len, uint8_t *bytecode_buf, size_t bytecode_len, char *filename, int eval_flags);
 
 uint64_t *QJS_ToCString(JSContext *ctx, JSValueConst val);
 int64_t QJS_ToInt64(JSContext *ctx, JSValue val);
@@ -129,7 +162,7 @@ JSValue QJS_NewFloat64(JSContext *ctx, uint64_t bits);
 uint64_t *QJS_AtomToCString(JSContext *ctx, JSAtom atom);
 
 uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v);
-JSValue QJS_ParseJSON(JSContext *ctx, const char *buf);
+JSValue QJS_ParseJSON(JSContext *ctx, const char *buf, size_t len);
 JSValue QJS_NewBool(JSContext *ctx, int val);
 uint64_t *QJS_GetArrayBuffer(JSContext *ctx, JSValue obj);
 uint64_t *QJS_JSONStringify(JSContext *ctx, JSValue v);

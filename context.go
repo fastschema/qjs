@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"time"
 )
 
@@ -15,6 +16,9 @@ type Context struct {
 	handle  *Handle
 	runtime *Runtime
 	global  *Value
+
+	// registryID identifies the context in calls from scripts to Go.
+	registryID uint64
 }
 
 func (c *Context) Call(name string, args ...uint64) *Value {
@@ -95,12 +99,8 @@ func (c *Context) Compile(file string, flags ...EvalOptionFunc) ([]byte, error) 
 	return compile(c, file, flags...)
 }
 
-// Global returns the global object, caching it for subsequent calls.
+// Global returns the global object. It must not be freed.
 func (c *Context) Global() *Value {
-	if c.global == nil {
-		c.global = c.Call("JS_GetGlobalObject", c.Raw())
-	}
-
 	return c.global
 }
 
@@ -124,10 +124,9 @@ func (c *Context) SetAsyncFunc(name string, fn AsyncFunction) {
 
 // ParseJSON parses given JSON string and returns an object value.
 func (c *Context) ParseJSON(v string) *Value {
-	cStr := c.runtime.NewStringHandle(v)
-	defer cStr.Free()
-
-	return c.Call("QJS_ParseJSON", c.Raw(), cStr.Raw())
+	return c.create(func() uint64 {
+		return c.runtime.callWithString("QJS_ParseJSON", 1, v, c.Raw())
+	})
 }
 
 // NewValue creates a new Value wrapper around the given handle.
@@ -142,19 +141,17 @@ func (c *Context) NewUninitialized() *Value {
 
 // NewNull creates a new null JavaScript value.
 func (c *Context) NewNull() *Value {
-	return c.Call("JS_NewNull")
+	return c.NewValue(NewHandle(c.runtime, rawNull))
 }
 
 // NewUndefined creates a new undefined JavaScript value.
 func (c *Context) NewUndefined() *Value {
-	return c.Call("JS_NewUndefined")
+	return c.NewValue(NewHandle(c.runtime, rawUndefined))
 }
 
 // NewDate creates a new JavaScript Date object from the given time.
 func (c *Context) NewDate(t *time.Time) *Value {
-	epochMs := float64(t.UnixNano()) / NanosToMillis // Nanoseconds to milliseconds
-
-	return c.Call("JS_NewDate", c.Raw(), math.Float64bits(epochMs))
+	return c.createWith("JS_NewDate", c.Raw(), math.Float64bits(float64(t.UnixMilli())))
 }
 
 // NewBool creates a new JavaScript boolean value.
@@ -164,57 +161,54 @@ func (c *Context) NewBool(b bool) *Value {
 		boolVal = 1
 	}
 
-	return c.Call("QJS_NewBool", c.Raw(), boolVal)
+	return c.createWith("QJS_NewBool", c.Raw(), boolVal)
 }
 
 // NewUint32 creates a new JavaScript number from uint32.
 func (c *Context) NewUint32(v uint32) *Value {
-	return c.Call("QJS_NewUint32", c.Raw(), uint64(v))
+	return c.createWith("QJS_NewUint32", c.Raw(), uint64(v))
 }
 
 // NewInt32 creates a new JavaScript number from int32.
 func (c *Context) NewInt32(v int32) *Value {
-	return c.Call("QJS_NewInt32", c.Raw(), uint64(v))
+	return c.createWith("QJS_NewInt32", c.Raw(), uint64(v))
 }
 
 // NewInt64 creates a new JavaScript number from int64.
 func (c *Context) NewInt64(v int64) *Value {
-	return c.Call("QJS_NewInt64", c.Raw(), uint64(v))
+	return c.createWith("QJS_NewInt64", c.Raw(), uint64(v))
 }
 
 // NewBigInt64 creates a new JavaScript BigInt from int64.
 func (c *Context) NewBigInt64(v int64) *Value {
-	return c.Call("QJS_NewBigInt64", c.Raw(), uint64(v))
+	return c.createWith("QJS_NewBigInt64", c.Raw(), uint64(v))
 }
 
 // NewBigUint64 creates a new JavaScript BigInt from uint64.
 func (c *Context) NewBigUint64(v uint64) *Value {
-	return c.Call("QJS_NewBigUint64", c.Raw(), v)
+	return c.createWith("QJS_NewBigUint64", c.Raw(), v)
 }
 
 // NewFloat64 creates a new JavaScript number from float64.
 func (c *Context) NewFloat64(v float64) *Value {
-	return c.Call("QJS_NewFloat64", c.Raw(), math.Float64bits(v))
+	return c.createWith("QJS_NewFloat64", c.Raw(), math.Float64bits(v))
 }
 
 // NewString creates a new JavaScript string value.
 func (c *Context) NewString(v string) *Value {
-	str := c.runtime.NewStringHandle(v)
-	defer str.Free()
-
-	return c.Call("QJS_NewString", c.Raw(), str.Raw())
+	return c.create(func() uint64 {
+		return c.runtime.callWithString("QJS_NewStringLen", 1, v, c.Raw())
+	})
 }
 
 // NewObject creates a new empty JavaScript object.
 func (c *Context) NewObject() *Value {
-	return c.Call("JS_NewObject", c.Raw())
+	return c.createWith("JS_NewObject", c.Raw())
 }
 
 // NewArray creates a new empty JavaScript array.
 func (c *Context) NewArray() *Array {
-	val := c.Call("JS_NewArray", c.Raw())
-
-	return NewArray(val)
+	return &Array{Value: c.createWith("JS_NewArray", c.Raw())}
 }
 
 // NewMap creates a new JavaScript Map object.
@@ -239,12 +233,9 @@ func (c *Context) NewSet() *Set {
 
 // NewAtom creates a new Atom from the given string.
 func (c *Context) NewAtom(v string) Atom {
-	cstr := c.runtime.NewStringHandle(v)
-	defer cstr.Free()
+	atom := c.runtime.callWithString("JS_NewAtomLen", 1, v, c.Raw())
 
-	atomValue := c.Call("JS_NewAtom", c.Raw(), cstr.Raw())
-
-	return Atom{context: c, Value: atomValue}
+	return Atom{context: c, Value: c.NewValue(NewHandle(c.runtime, atom))}
 }
 
 // NewAtomIndex creates a new Atom with the given index.
@@ -257,21 +248,19 @@ func (c *Context) NewAtomIndex(index int64) Atom {
 
 // NewArrayBuffer creates a new JavaScript ArrayBuffer with the given binary data.
 func (c *Context) NewArrayBuffer(binaryData []byte) *Value {
-	ptr := c.Malloc(uint64(len(binaryData)))
-	defer c.FreeHandle(ptr)
-
-	c.MemWrite(uint32(ptr), binaryData)
-
-	return c.Call("QJS_NewArrayBufferCopy", c.Raw(), ptr, uint64(len(binaryData)))
+	return c.create(func() uint64 {
+		return c.runtime.callWithString("QJS_NewArrayBufferCopy", 1, string(binaryData), c.Raw())
+	})
 }
 
 // NewError creates a new JavaScript Error object from Go error.
 func (c *Context) NewError(e error) *Value {
-	errString := c.NewString(e.Error())
-	errVal := c.Call("JS_NewError", c.Raw())
-	errVal.SetPropertyStr("message", errString)
+	return c.orUndefined(func() *Value {
+		errVal := c.Call("JS_NewError", c.Raw())
+		errVal.SetPropertyStr("message", c.NewString(e.Error()))
 
-	return errVal
+		return errVal
+	})
 }
 
 // HasException returns true if there is a pending exception.
@@ -287,8 +276,10 @@ func (c *Context) Exception() error {
 	return val.Exception()
 }
 
-// Throw throws a value as an exception.
+// Throw throws a value as an exception. It takes ownership of v.
 func (c *Context) Throw(v *Value) *Value {
+	v.handle.disown()
+
 	return c.Call("JS_Throw", c.Raw(), v.Raw())
 }
 
@@ -348,40 +339,29 @@ func (c *Context) ThrowInternalError(format string, args ...any) *Value {
 }
 
 // Function creates a JavaScript function that wraps the given Go function.
+//
+// The arguments of the function (This.Args) are freed when Go does not use them any
+// more. Call Free to free a large argument at once.
 func (c *Context) Function(fn Function, isAsyncs ...bool) *Value {
 	isAsync := uint64(0)
 	if len(isAsyncs) > 0 && isAsyncs[0] {
 		isAsync = 1
 	}
 
-	fnID := c.runtime.registry.Register(fn)
-	ctxID := c.runtime.registry.Register(c)
-	proxyFuncVal := c.Call("QJS_CreateFunctionProxy", c.Raw(), fnID, ctxID, isAsync)
-
-	// Registry: Store IDs for cleanup and callback identification
-	proxyFuncVal.SetPropertyStr("__fnID", c.NewInt64(int64(fnID)))
-	proxyFuncVal.SetPropertyStr("__ctxID", c.NewInt64(int64(ctxID)))
-
-	return proxyFuncVal
+	return c.newFunction(&goFunction{call: fn}, isAsync)
 }
 
 // Invoke invokes a function with given this value and arguments.
 func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (value *Value, err error) {
 	defer recoverFailure(&value, &err)
+	defer runtime.KeepAlive(fn)
+	defer runtime.KeepAlive(this)
+	defer runtime.KeepAlive(args)
 
 	argc, argvPtr := createJsCallArgs(c, args...)
 	defer c.FreeHandle(argvPtr)
 
-	jsCallArgs := []uint64{
-		c.Raw(),
-		fn.Raw(),
-		this.Raw(),
-		argc,
-		argvPtr,
-	}
-	result := c.Call("QJS_Call", jsCallArgs...)
-
-	return normalizeJsValue(c, result)
+	return c.callJS("QJS_Call", c.Raw(), fn.Raw(), this.Raw(), argc, argvPtr)
 }
 
 // createJsCallArgs marshals Go Value arguments to WASM memory for JavaScript calls.

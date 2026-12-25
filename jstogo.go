@@ -6,22 +6,20 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"runtime"
 	"time"
 )
 
+// ToGoValue converts a JavaScript value to a Go value.
+//
+// An object that ToJsValue created is converted back to its original Go type, with
+// the changes that scripts made. If the content does not match the type any more, the
+// result has the type that the object would have without Go, such as map[string]any.
+// Structs with exported methods, errors, channels and functions are returned as the
+// original Go value, without the changes.
 func ToGoValue[T any](input *Value, samples ...T) (v T, err error) {
-	registryID := input.GetPropertyStr("__registry_id")
-	if !registryID.IsUndefined() && !registryID.IsNull() {
-		registryVal, ok := input.context.runtime.registry.Get(uint64(registryID.Int64()))
-		if ok {
-			val, ok := registryVal.(T)
-			if !ok {
-				return v, fmt.Errorf("type assertion failed for registry value: expected %T, got %T", v, registryVal)
-			}
-
-			return val, nil
-		}
-	}
+	defer recoverFailure(nil, &err)
+	defer runtime.KeepAlive(input)
 
 	return toGoValue(NewTracker[uint64](), input, samples...)
 }
@@ -31,81 +29,136 @@ func toGoValue[T any](
 	input *Value,
 	samples ...T,
 ) (v T, err error) {
-	temp, sample := createTemp(samples...)
+	_, sample := createTemp(samples...)
+
 	switch any(sample).(type) {
 	case *Value:
-		tvv, _ := any(input).(T)
+		tvv, _ := any(tracker.valueForGo(input)).(T)
 
 		return tvv, nil
 	case Value:
-		tv, _ := any(*input).(T)
+		tv, _ := any(*tracker.valueForGo(input)).(T)
 
 		return tv, nil
 	}
 
-	defer func() {
-		v, err = processTempValue("ToGoValue", temp, err, sample)
-	}()
-
-	// If JS value is a QJSProxyValue, extract the Go value from the registry
-	if input.IsQJSProxyValue() {
-		proxyID := input.GetPropertyStr("proxyId")
-		temp, _ = input.context.runtime.registry.Get(uint64(proxyID.Int64()))
-
-		return v, nil
-	}
-
-	var ok bool
-	if temp, ok, err = jsPrimitivesToGo(tracker, input, sample); ok {
+	if err := tracker.enter(); err != nil {
 		return v, err
 	}
+	defer tracker.leave()
 
-	if input.IsGlobalInstanceOf("Date") {
-		temp, err = JsTimeToGo(input)
+	temp, err := convertJsValue(tracker, input, sample)
 
-		return v, err
+	return processTempValue("ToGoValue", temp, err, sample)
+}
+
+// valueForGo returns the value for a Go variable of type Value. The values inside of
+// objects and arrays are freed after the conversion, so Go needs its own reference.
+func (tracker *Tracker[T]) valueForGo(input *Value) *Value {
+	if tracker.depth == 0 {
+		return input
 	}
 
-	if input.IsGlobalInstanceOf("RegExp") {
-		temp = input.String()
+	return input.keep()
+}
 
-		return v, err
+// convertJsValue converts a value to the type of the sample, if it is not nil.
+// The result can have a different type when the value does not match.
+func convertJsValue[T any](tracker *Tracker[uint64], input *Value, sample T) (temp any, err error) {
+	kind := input.kind()
+	if kind == kindProxyValue {
+		temp, _ = input.goValue()
+
+		return temp, nil
 	}
 
-	if input.IsByteArray() {
-		temp, err = JsArrayBufferToGo(input)
-
-		return v, err
+	original, hint, ok := input.originalGoValue()
+	if ok {
+		if temp, ok := matchGoType(original, sample); ok {
+			return temp, nil
+		}
 	}
 
-	if IsTypedArray(input) {
-		temp, err = JsTypedArrayToGo(input)
+	if target := reflect.TypeOf(sample); target != nil {
+		// Convert the value that the pointer refers to.
+		if target.Kind() == reflect.Pointer && !isGoStruct(target) && !IsNumericType(target) &&
+			kind != kindNull && kind != kindUndefined {
+			elem, err := toGoValue(tracker, input, reflect.Zero(target.Elem()).Interface())
+			if err != nil {
+				return nil, err
+			}
 
-		return v, err
+			value, err := reflectAs(elem, target.Elem())
+			if err != nil {
+				return nil, err
+			}
+
+			return pointerTo(value.Convert(target.Elem())).Interface(), nil
+		}
+
+		return convertJsKind(tracker, input, kind, sample)
 	}
 
-	if input.IsMap() {
-		temp, err = jsObjectToGo(tracker, input, sample)
+	// Convert the object back to its original type, unless a script has changed it too
+	// much.
+	if hint != nil && tracker.retries < maxConvertRetries {
+		temp, err := toGoValue(tracker, input, reflect.Zero(hint).Interface())
+		if err == nil || tracker.failed || errors.Is(err, errTooDeep) {
+			return temp, err
+		}
 
-		return v, err
+		tracker.retries++
 	}
 
-	if input.IsSet() {
-		temp, err = jsSetToGoWithContext(tracker, input, sample)
-
-		return v, err
+	if temp, err = convertJsKind(tracker, input, kind, sample); err != nil {
+		tracker.failed = true
 	}
 
-	if input.IsArray() {
-		temp, err = jsArrayToGoWithContext(tracker, input, sample)
+	return temp, err
+}
 
-		return v, err
+func convertJsKind[T any](
+	tracker *Tracker[uint64],
+	input *Value,
+	kind valueKind,
+	sample T,
+) (any, error) {
+	if input.isException() {
+		return nil, input.context.Exception()
 	}
 
-	// Fallback for all other object types
-	temp, err = jsObjectToGo(tracker, input, sample)
-
-	return v, err
+	switch kind {
+	case kindString:
+		return jsStringToGo(input, sample)
+	case kindBigInt:
+		return JsBigIntToGo(input, sample)
+	case kindNumber:
+		return JsNumberToGo(input, sample)
+	case kindBool:
+		return input.Bool(), nil
+	case kindError:
+		return input.Exception(), nil
+	case kindNull, kindUndefined:
+		return nil, nil
+	case kindSymbol:
+		return nil, errors.New("unsupported type: Symbol")
+	case kindFunction:
+		return jsFuncToGo(input, sample)
+	case kindDate:
+		return JsTimeToGo(input)
+	case kindRegExp:
+		return input.String(), nil
+	case kindArrayBuffer:
+		return JsArrayBufferToGo(input)
+	case kindTypedArray, kindDataView:
+		return JsTypedArrayToGo(input)
+	case kindSet:
+		return jsSetToGoWithContext(tracker, input, sample)
+	case kindArray:
+		return jsArrayToGoWithContext(tracker, input, sample)
+	default:
+		return jsObjectToGo(tracker, input, sample)
+	}
 }
 
 // JsNumberToGo converts JavaScript numbers to Go numeric types.
@@ -182,17 +235,16 @@ func JsBigIntToGo[T any](input *Value, samples ...T) (v T, err error) {
 
 // JsTimeToGo converts a JS Date object into a time.Time value.
 func JsTimeToGo(input *Value) (time.Time, error) {
-	jsTime, err := input.InvokeJS("getTime")
-	if err != nil {
-		return time.Time{}, newInvokeErr(input, err)
+	if !input.IsDate() {
+		return time.Time{}, fmt.Errorf("cannot call getTime on JS value '%s'", input.String())
 	}
-	defer jsTime.Free()
 
-	ms := jsTime.Int64()
-	seconds := ms / 1000
-	nanoseconds := (ms % 1000) * int64(time.Millisecond)
+	t, ok := input.epochTime()
+	if !ok {
+		return time.Time{}, errInvalidDate
+	}
 
-	return time.Unix(seconds, nanoseconds).In(time.UTC), nil
+	return t.UTC(), nil
 }
 
 // JsArrayBufferToGo converts an ArrayBuffer to a []byte.
@@ -206,26 +258,45 @@ func JsArrayBufferToGo(input *Value) ([]byte, error) {
 
 // JsTypedArrayToGo return the underlying byte slice from a TypedArray/DataView.
 func JsTypedArrayToGo(input *Value) ([]byte, error) {
-	buffer := input.GetPropertyStr("buffer")
+	buffer, err := input.getProperty("buffer")
+	if err != nil {
+		return nil, err
+	}
 	defer buffer.Free()
 
 	if buffer.IsUndefined() || buffer.IsNull() {
 		return nil, ErrMissingBufferProperty
 	}
 
-	if buffer.IsByteArray() {
-		offset := uint(input.GetPropertyStr("byteOffset").Int64())
-		length := uint(input.GetPropertyStr("byteLength").Int64())
-
-		fullBytes := buffer.ToByteArray()
-		if offset+length > uint(len(fullBytes)) {
-			return nil, newMaxLengthExceededErr(length, int64(len(fullBytes)), 0)
-		}
-
-		return fullBytes[offset : offset+length], nil
+	if !buffer.IsByteArray() {
+		return nil, ErrNotByteArray
 	}
 
-	return nil, ErrNotByteArray
+	// A script can define these properties with any value.
+	var bounds [2]int64
+
+	for i, name := range []string{"byteOffset", "byteLength"} {
+		value, err := input.getProperty(name)
+		if err != nil {
+			return nil, err
+		}
+
+		if value.IsNumber() {
+			bounds[i] = value.Int64()
+		}
+
+		value.Free()
+	}
+
+	offset, length := bounds[0], bounds[1]
+	fullBytes := buffer.ToByteArray()
+	size := int64(len(fullBytes))
+
+	if offset < 0 || length < 0 || offset > size || length > size-offset {
+		return nil, newMaxLengthExceededErr(uint(length), size, 0)
+	}
+
+	return fullBytes[offset : offset+length], nil
 }
 
 // JsSetToGo converts JavaScript Set to Go types.
@@ -240,6 +311,13 @@ func jsSetToGoWithContext[T any](
 ) (v T, err error) {
 	if !input.IsSet() {
 		return v, newJsToGoErr(input, nil, "Set")
+	}
+
+	var ct CircularTracker[uint64]
+	defer ct.cleanup()
+
+	if err := ct.trackValue(tracker, input); err != nil {
+		return v, err
 	}
 
 	setVal := input.ToSet()
@@ -277,17 +355,29 @@ func mapEntryToGoWithContext(
 		return k, v, newJsToGoErr(jsKey, keyErr, "map key")
 	}
 
-	k = reflect.ValueOf(goKeyFromJs).Convert(goKeyType)
-	valueSample := reflect.New(goValueType).Elem().Interface()
-	goValFromJs, valErr := toGoValue(ctx, jsValue, valueSample)
+	// The keys of an object are strings.
+	if goKeyType.Kind() == reflect.Bool && jsKey.IsString() {
+		goKeyFromJs = jsKey.String() == "true"
+	}
 
-	switch {
-	case valErr != nil:
-		return k, v, newJsToGoErr(jsValue, valErr, "map value")
-	case goValFromJs == nil:
-		v = reflect.Zero(goValueType)
-	default:
-		v = reflect.ValueOf(goValFromJs).Convert(goValueType)
+	if k, err = reflectAs(goKeyFromJs, goKeyType); err != nil {
+		return k, v, newJsToGoErr(jsKey, err, "map key")
+	}
+
+	// Objects from Go can not be used as a key if they contain a slice or a map.
+	if !k.Comparable() {
+		return k, v, newJsToGoErr(jsKey, nil, "map key")
+	}
+
+	valueSample := reflect.New(goValueType).Elem().Interface()
+
+	goValFromJs, err := toGoValue(ctx, jsValue, valueSample)
+	if err == nil {
+		v, err = reflectAs(goValFromJs, goValueType)
+	}
+
+	if err != nil {
+		return k, v, newJsToGoErr(jsValue, err, "map value")
 	}
 
 	return k, v, nil
@@ -319,30 +409,24 @@ func jsObjectOrMapToGoMap[T any](
 		return v, err
 	}
 
-	var forEachErr error
-
 	resultMap := reflect.MakeMap(targetType)
-	targetKeyType := targetType.Key()
-	targetValueType := targetType.Elem()
 
-	obj.ForEach(func(key, value *Value) {
-		if forEachErr != nil {
-			return
-		}
-
-		if targetKey, targetValue, err := mapEntryToGoWithContext(
+	err = eachEntry(obj, func(key, value *Value) error {
+		targetKey, targetValue, err := mapEntryToGoWithContext(
 			tracker,
 			key, value,
-			targetKeyType, targetValueType,
-		); err != nil {
-			forEachErr = err
-		} else {
-			resultMap.SetMapIndex(targetKey, targetValue)
+			targetType.Key(), targetType.Elem(),
+		)
+		if err != nil {
+			return err
 		}
-	})
 
-	if forEachErr != nil {
-		return v, forEachErr
+		resultMap.SetMapIndex(targetKey, targetValue)
+
+		return nil
+	})
+	if err != nil {
+		return v, err
 	}
 
 	temp = resultMap.Interface()
@@ -414,31 +498,23 @@ func processObjectFields(
 	structValue reflect.Value,
 	fieldMap map[string]FieldPath,
 ) error {
-	var forEachErr error
-
-	obj.ForEach(func(key, value *Value) {
-		if forEachErr != nil || value.IsNull() || value.IsUndefined() {
-			return
+	return eachEntry(obj, func(key, value *Value) error {
+		if value.IsNull() || value.IsUndefined() {
+			return nil
 		}
 
-		propName := key.String()
-
-		fieldInfo, ok := fieldMap[propName]
+		fieldInfo, ok := fieldMap[key.String()]
 		if !ok {
-			return
+			return nil
 		}
 
 		fieldValue := getFieldValue(structValue, fieldInfo.indices)
-		if !fieldValue.IsValid() {
-			return
+		if !fieldValue.IsValid() || !fieldValue.CanSet() {
+			return nil
 		}
 
-		if err := setFieldValue(tracker, fieldValue, value, fieldInfo); err != nil {
-			forEachErr = err
-		}
+		return setFieldValue(tracker, fieldValue, value, fieldInfo)
 	})
-
-	return forEachErr
 }
 
 // getFieldValue navigates to the target field through embedded structs.
@@ -446,7 +522,11 @@ func getFieldValue(structValue reflect.Value, indices []int) reflect.Value {
 	fieldValue := structValue
 	for i, idx := range indices {
 		if fieldValue.Kind() == reflect.Pointer {
-			if fieldValue.IsNil() && fieldValue.CanSet() {
+			if fieldValue.IsNil() {
+				if !fieldValue.CanSet() {
+					return reflect.Value{}
+				}
+
 				fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
 			}
 
@@ -466,7 +546,16 @@ func getFieldValue(structValue reflect.Value, indices []int) reflect.Value {
 func setFieldValue(tracker *Tracker[uint64], fieldValue reflect.Value, jsValue *Value, fieldInfo FieldPath) error {
 	fieldType := fieldInfo.field.Type
 
-	if IsImplementsJSONUnmarshaler(fieldType) {
+	// An object that was created from this type has the structure of the type, not of
+	// its JSON.
+	original, hint, ok := jsValue.originalGoValue()
+	if ok && reflect.TypeOf(original).AssignableTo(fieldType) {
+		fieldValue.Set(reflect.ValueOf(original))
+
+		return nil
+	}
+
+	if hint != fieldType && fieldType.Kind() != reflect.Interface && IsImplementsJSONUnmarshaler(fieldType) {
 		return setFieldWithJSONUnmarshaler(fieldValue, jsValue, fieldInfo, fieldType)
 	}
 
@@ -517,7 +606,13 @@ func setFieldWithDirectConversion(
 ) error {
 	fieldSample := reflect.New(fieldType).Elem().Interface()
 
+	var value reflect.Value
+
 	converted, err := toGoValue(tracker, jsValue, fieldSample)
+	if err == nil {
+		value, err = reflectAs(converted, fieldType)
+	}
+
 	if err != nil {
 		return newJsToGoErr(
 			jsValue, err,
@@ -525,7 +620,7 @@ func setFieldWithDirectConversion(
 		)
 	}
 
-	fieldValue.Set(reflect.ValueOf(converted))
+	fieldValue.Set(value)
 
 	return nil
 }
@@ -563,6 +658,10 @@ func jsObjectToGo[T any](
 		return jsArrayToGoWithContext(tracker, input, sample)
 	}
 
+	if targetType.Kind() == reflect.Complex64 || targetType.Kind() == reflect.Complex128 {
+		return jsObjectToGoComplex(input, targetType, sample)
+	}
+
 	// Fallback for other types
 	tempPtr := reflect.New(targetType).Interface()
 
@@ -583,15 +682,37 @@ func jsObjectToGo[T any](
 	return processTempValue("JsObjectToGo", temp, err, sample)
 }
 
-func JsFuncToGo[T any](input *Value, samples ...T) (v T, err error) {
-	return jsFuncToGo(NewTracker[uint64](), input, samples...)
+// jsObjectToGoComplex is the opposite of GoComplexToJs.
+func jsObjectToGoComplex[T any](input *Value, targetType reflect.Type, sample T) (v T, err error) {
+	var parts [2]float64
+
+	for i, name := range []string{"real", "imag"} {
+		value, err := input.getProperty(name)
+		if err != nil {
+			return v, err
+		}
+
+		if !value.IsNumber() {
+			value.Free()
+
+			return v, newInvalidJsInputErr("complex number", input)
+		}
+
+		parts[i] = value.Float64()
+	}
+
+	temp := reflect.ValueOf(complex(parts[0], parts[1])).Convert(targetType).Interface()
+
+	return processTempValue("JsObjectToGo", temp, nil, sample)
 }
 
-func jsFuncToGo[T any](
-	tracker *Tracker[uint64],
-	input *Value,
-	samples ...T,
-) (v T, err error) {
+// JsFuncToGo converts a JavaScript function to a Go function. The Go function can be
+// used until the runtime is closed, also after input was freed.
+func JsFuncToGo[T any](input *Value, samples ...T) (v T, err error) {
+	return jsFuncToGo(input, samples...)
+}
+
+func jsFuncToGo[T any](input *Value, samples ...T) (v T, err error) {
 	if !input.IsFunction() {
 		return v, newInvalidJsInputErr("function", input)
 	}
@@ -608,8 +729,9 @@ func jsFuncToGo[T any](
 	}
 
 	ctx := input.Context()
+	jsFunc := input.keep()
 	goFunc := func(args []reflect.Value) (results []reflect.Value) {
-		return createJsFunctionHandler(ctx, input, tracker, fnType, args)
+		return createJsFunctionHandler(ctx, jsFunc, fnType, args)
 	}
 
 	fn := reflect.MakeFunc(fnType, goFunc)
@@ -622,7 +744,6 @@ func jsFuncToGo[T any](
 func createJsFunctionHandler(
 	ctx *Context,
 	input *Value,
-	tracker *Tracker[uint64],
 	fnType reflect.Type,
 	args []reflect.Value,
 ) (results []reflect.Value) {
@@ -653,7 +774,7 @@ func createJsFunctionHandler(
 
 	defer jsResult.Free()
 
-	return handleJsFunctionResult(jsResult, tracker, fnType, results)
+	return handleJsFunctionResult(jsResult, fnType, results)
 }
 
 // convertArgsToJS converts Go function arguments to JavaScript values.
@@ -729,7 +850,6 @@ func convertArgsToJS(
 // handleJsFunctionResult processes the result of a JavaScript function call.
 func handleJsFunctionResult(
 	jsResult *Value,
-	tracker *Tracker[uint64],
 	fnType reflect.Type,
 	results []reflect.Value,
 ) []reflect.Value {
@@ -744,7 +864,7 @@ func handleJsFunctionResult(
 		return results
 	}
 
-	goResult, err := toGoValue[any](tracker, jsResult)
+	goResult, err := ToGoValue[any](jsResult)
 	if err != nil {
 		results[len(results)-1] = reflect.ValueOf(
 			fmt.Errorf("failed to convert JS function result '%s' to Go: %w", jsResult.Type(), err),
@@ -771,57 +891,6 @@ func handleJsFunctionResult(
 	}
 
 	return results
-}
-
-// jsPrimitivesToGo converts JavaScript primitive types to Go types.
-func jsPrimitivesToGo[T any](
-	tracker *Tracker[uint64],
-	input *Value,
-	sample T,
-) (val any, ok bool, err error) {
-	if input.IsString() {
-		result, err := jsStringToGo(input, sample)
-
-		return result, true, err
-	}
-
-	if input.IsBigInt() {
-		result, err := JsBigIntToGo(input, sample)
-
-		return result, true, err
-	}
-
-	if input.IsNumber() {
-		result, err := JsNumberToGo(input, sample)
-
-		return result, true, err
-	}
-
-	if input.IsBool() {
-		val, err := processTempValue("JsBigIntToGo", input.Bool(), nil, true)
-
-		return val, true, err
-	}
-
-	if input.IsError() {
-		return input.Exception(), true, nil
-	}
-
-	if input.IsNull() || input.IsUndefined() {
-		return nil, true, nil
-	}
-
-	if input.IsSymbol() {
-		return nil, true, errors.New("unsupported type: Symbol")
-	}
-
-	if input.IsFunction() {
-		result, err := jsFuncToGo(tracker, input, sample)
-
-		return result, true, err
-	}
-
-	return nil, false, nil // No primitive type matched
 }
 
 // jsStringToGo handles string to various type conversions.
