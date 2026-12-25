@@ -1,10 +1,9 @@
 name: tests
 on:
   push:
+    branches: [master]
     paths-ignore:
       - 'examples/**'
-    tags-ignore:
-      - '*.*'
   pull_request:
     paths-ignore:
       - 'examples/**'
@@ -39,6 +38,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
+      # Go 1.22 does not write the UUID that current macOS versions require.
+      - name: Add UUID to macOS binaries
+        if: ${{ runner.os == 'macOS' && matrix.go == '1.22.x' }}
+        run: echo "GOFLAGS=-ldflags=-B=gobuildid" >> "$GITHUB_ENV"
       - name: Test
         run: go test ./... -race -count=1 -timeout 20m -coverprofile=coverage.txt -covermode=atomic
       - name: Upload coverage reports to Codecov
