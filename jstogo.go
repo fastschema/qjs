@@ -117,11 +117,17 @@ func convertJsValue[T any](tracker *Tracker[uint64], input *Value, sample T) (te
 	return temp, err
 }
 
-func convertJsKind[T any](
+// convertJsKind converts a value of the given kind to the type of the sample, if it
+// is not nil.
+//
+// This function must not be generic. When two packages compile the same generic
+// function, Go 1.22.0 can link the code of one copy with the jump table of the other
+// one, and a large switch then runs the wrong case. Go 1.22.1 fixed this.
+func convertJsKind(
 	tracker *Tracker[uint64],
 	input *Value,
 	kind valueKind,
-	sample T,
+	sample any,
 ) (any, error) {
 	if input.isException() {
 		return nil, input.context.Exception()
