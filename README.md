@@ -109,11 +109,18 @@ if err != nil {
 }
 defer result.Free()
 // Output: name: Alice, age: 30, city: New York
-log.Println(result.GetPropertyStr("info").String())
+info := result.GetPropertyStr("info")
+defer info.Free()
+log.Println(info.String())
+
+person := result.GetPropertyStr("person")
+defer person.Free()
+name := person.GetPropertyStr("name")
+defer name.Free()
 // Output: Alice
-log.Println(result.GetPropertyStr("person").GetPropertyStr("name").String())
-// Output: 30
-log.Println(result.GetPropertyStr("person").GetPropertyStr("age").Int32())
+log.Println(name.String())
+// Output: 30. Numbers, booleans, null and undefined need no Free.
+log.Println(person.GetPropertyStr("age").Int32())
 ```
 
 ### Go function binding
@@ -194,6 +201,7 @@ func main() {
 
 			// Call the corresponding JS function
 			handlers := runtime.Context().Global().GetPropertyStr("handlers")
+			defer handlers.Free()
 			result := must(handlers.InvokeJS(methodName))
 			fmt.Fprint(w, result.String())
 			result.Free()
@@ -220,7 +228,12 @@ ctx.SetAsyncFunc("asyncFunction", func(this *qjs.This) {
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		result := this.Context().NewString("Async result from Go!")
-		this.Promise().Resolve(result)
+		defer result.Free()
+
+		if err := this.Promise().Resolve(result); err != nil {
+			// The runtime was closed in the meantime.
+			log.Println(err)
+		}
 	}()
 })
 
@@ -247,7 +260,10 @@ if err != nil {
 
 // Output: Async result from Go!
 log.Println("Awaited value:", val.String())
+val.Free()
 ```
+
+A goroutine can use the runtime while a script runs: its calls start when the script waits, calls a Go function or ends. Do not wait in a Go function for a goroutine that can only go on after this function has returned. To run scripts in parallel, use a [pool](#pool) of runtimes.
 
 **Top level await**
 
@@ -453,11 +469,11 @@ goFuncWithContext := func(c context.Context, num int) int {
 }
 
 // Convert Go function to JavaScript function
-jsFuncWithContext, err := qjs.ToJSValue(ctx, goFuncWithContext)
+jsFuncWithContext, err := qjs.ToJsValue(ctx, goFuncWithContext)
 if err != nil {
 	log.Fatal("Func conversion error:", err)
 }
-defer jsFuncWithContext.Free()
+// The global object owns the function now, so it must not be freed.
 ctx.Global().SetPropertyStr("funcWithContext", jsFuncWithContext)
 
 // Create a helper function that returns a ProxyValue
@@ -524,7 +540,7 @@ func main() {
 
 	ctx.Global().SetPropertyStr("goInt", ctx.NewInt32(55))
 	ctx.Global().SetPropertyStr("goString", ctx.NewString("Hello, World!"))
-	jsUser, err := qjs.ToJSValue(ctx, User{ID: 1, Name: "Alice", Age: 25})
+	jsUser, err := qjs.ToJsValue(ctx, User{ID: 1, Name: "Alice", Age: 25})
 	if err != nil {
 		log.Fatalf("Failed to convert User to JS value: %v", err)
 	}
@@ -545,7 +561,7 @@ func main() {
 	}
 	defer result.Free()
 
-	goPost, err := qjs.JsValueToGo[Post](result)
+	goPost, err := qjs.ToGoValue[Post](result)
 	if err != nil {
 		log.Fatalf("Failed to convert JS value to Post: %v", err)
 	}
@@ -567,6 +583,21 @@ func main() {
 	log.Printf("Author Is Adult: %t\n", goPost.Author.IsAdult())
 }
 ```
+
+**Values that a script changes**
+
+`ToJsValue` copies the data of a Go value. When a script returns the object, `ToGoValue` converts its current content, with the changes of the script:
+
+| Go value | What Go receives |
+|----------|------------------|
+| Maps, slices, arrays and structs without exported methods | The current content, in the original Go type. If it does not fit into this type any more, the type is the one of a JavaScript object, such as `map[string]any` |
+| Structs with exported methods, `error`, channels and functions | The original value. **Changes of the script are lost** |
+| `ProxyValue` | The original value |
+
+- To receive the changes of a struct with methods, return a copy, for example `({...user})`, and convert it with `qjs.ToGoValue[User](result)`.
+- Unexported fields, and fields with the tag `json:"-"`, are not visible to scripts. They are empty in a struct that was converted back.
+- Dates have a precision of milliseconds and are converted to UTC. Integers above 2<sup>53</sup> lose precision.
+- An invalid `Date` and a value with more than 10000 nested levels can not be converted, and `ToGoValue` returns an error.
 
 ### Pool
 
@@ -705,8 +736,8 @@ value.Free()                             // Release memory
 ...
 
 // ProxyValue Operations
-qjs.JsValueToGo[T](value)               // Extract Go value from ProxyValue
-qjs.ToJSValue(ctx, goValue)             // Convert Go value to JS (auto-detects ProxyValue need)
+qjs.ToGoValue[T](value)               // Extract Go value from ProxyValue
+qjs.ToJsValue(ctx, goValue)             // Convert Go value to JS (auto-detects ProxyValue need)
 ...
 ```
 
@@ -746,10 +777,12 @@ type Option struct {
 ### Memory Management
 
 **Critical Rules:**
-- Always call `result.Free()` on JavaScript values.
+- Always call `Free()` on the values that you receive, also on the results of `GetPropertyStr` and `GetPropertyIndex`. Only numbers, booleans, `null` and `undefined` do not need it.
 - Always call `rt.Close()` when done with runtime.
 - Don't free functions registered to global object.
-- Don't free object properties directly – free the entire object.
+- Don't free the global object.
+- The arguments of a Go function (`this.Args()`) are freed automatically. Call `Free()` on large arguments to release their memory at once.
+- Each evaluation of a module keeps about 1 KB until the runtime is closed. Evaluate a module once and call its functions, or use a new runtime from time to time.
 - Don't free a value after you pass it to `SetProperty`, `SetPropertyStr` or `SetPropertyIndex` – the object owns it.
 - Don't use a promise after `Await()` – it is released, and `Free()` has no effect.
 - After an error that matches `qjs.ErrRuntimeUnusable`, the runtime can only be closed. `Pool.Put` does this for you.
