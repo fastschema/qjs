@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -229,7 +230,7 @@ func TestRuntime(t *testing.T) {
 
 	t.Run("FreeHandleError", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		rt := must(qjs.New(qjs.Option{Context: ctx}))
+		rt := must(qjs.New(qjs.Option{Context: ctx, CloseOnContextDone: true}))
 		ptr := rt.Malloc(1024)
 		cancel() // Cancel context to simulate error
 		assert.Panics(t, func() {
@@ -285,7 +286,10 @@ func TestRuntime(t *testing.T) {
 	})
 
 	t.Run("CacheDirWithInvalidPath", func(t *testing.T) {
-		_, err := qjs.New(qjs.Option{CacheDir: "/invalid/path/that/does/not/exist", DisableBuildCache: true})
+		file := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
+
+		_, err := qjs.New(qjs.Option{CacheDir: filepath.Join(file, "cache"), DisableBuildCache: true})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create compilation cache")
 	})

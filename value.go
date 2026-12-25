@@ -1,6 +1,7 @@
 package qjs
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
@@ -225,32 +226,33 @@ func (v *Value) GetOwnPropertyNames() (_ []string, err error) {
 
 	for i := range names {
 		names[i] = pList[i].String()
+		pList[i].atom.Free()
 	}
 
 	return names, nil
 }
 
 func (v *Value) GetOwnProperties() []OwnProperty {
-	ptr, entriesCount := v.context.CallUnPack(
-		"QJS_GetOwnPropertyNames",
-		v.Ctx(),
-		v.Raw(),
-	)
+	// The packed pointer owns the entries.
+	packed := v.context.runtime.Call("QJS_GetOwnPropertyNames", v.Ctx(), v.Raw())
+	defer packed.Free()
+
+	ptr, entriesCount := v.context.runtime.mem.UnpackPtr(packed.raw)
 	if entriesCount == 0 {
 		return []OwnProperty{}
 	}
 
 	// Block size: number of entries * sizeof(JSPropertyEnum)
 	blockSize := entriesCount * jsPropertyEnumSize
-	bytes := v.context.MemRead(ptr, uint64(blockSize))
+	entriesData := v.context.MemRead(ptr, uint64(blockSize))
 
 	// SAFETY: This converts C memory layout to Go structs.
 	// The memory comes from QJS C code and matches JSPropertyEnum layout.
 	// This is safe because:
 	// 1. Memory size is validated (size * jsPropertyEnumSize)
 	// 2. JSPropertyEnum layout matches C struct layout
-	// 3. Memory lifetime is managed by context.FreeHandle()
-	entries := unsafe.Slice((*JSPropertyEnum)(unsafe.Pointer(&bytes[0])), entriesCount)
+	// 3. The memory is released when this function returns
+	entries := unsafe.Slice((*JSPropertyEnum)(unsafe.Pointer(&entriesData[0])), entriesCount)
 
 	property := make([]OwnProperty, len(entries))
 
@@ -265,34 +267,40 @@ func (v *Value) GetOwnProperties() []OwnProperty {
 		}
 	}
 
-	v.context.FreeHandle(uint64(ptr))
-
 	return property
 }
 
 func (v *Value) GetProperty(name *Value) *Value {
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
+	defer func() { v.Call("JS_FreeAtom", v.Ctx(), atom.Raw()) }()
 
 	return v.Call("JS_GetProperty", v.Ctx(), v.Raw(), atom.Raw())
 }
 
+// SetProperty sets the value of the property with the given name.
+// It takes ownership of val, so val must not be freed. The name is not consumed.
 func (v *Value) SetProperty(name, val *Value) {
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
+	defer func() { v.Call("JS_FreeAtom", v.Ctx(), atom.Raw()) }()
+
 	v.Call("JS_SetProperty", v.Ctx(), v.Raw(), atom.Raw(), val.Raw())
 }
 
 // GetPropertyStr returns the value of the property with the given name.
 func (v *Value) GetPropertyStr(name string) *Value {
-	nameVal := v.context.NewStringHandle(name)
-	defer v.context.FreeHandle(nameVal.Raw())
+	nameVal := v.context.runtime.NewStringHandle(name)
+	defer nameVal.Free()
 
 	return v.Call("JS_GetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw())
 }
 
 // SetPropertyStr sets the value of the property with the given name.
+// It takes ownership of val, so val must not be freed.
 func (v *Value) SetPropertyStr(name string, val *Value) {
 	if val != nil {
-		nameVal := v.context.NewStringHandle(name)
+		nameVal := v.context.runtime.NewStringHandle(name)
+		defer nameVal.Free()
+
 		v.Call("JS_SetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw(), val.Raw())
 	}
 }
@@ -335,7 +343,9 @@ func (v *Value) Invoke(fname string, args ...any) (_ *Value, err error) {
 }
 
 // InvokeJS call the object's method with the given name and JS arguments.
-func (v *Value) InvokeJS(fname string, args ...*Value) (*Value, error) {
+func (v *Value) InvokeJS(fname string, args ...*Value) (value *Value, err error) {
+	defer recoverFailure(&value, &err)
+
 	if !v.IsObject() {
 		return v.NewUndefined(), ErrCallFuncOnNonObject
 	}
@@ -357,6 +367,7 @@ func (v *Value) InvokeJS(fname string, args ...*Value) (*Value, error) {
 }
 
 // SetPropertyIndex sets the value of the property with the given index.
+// It takes ownership of val, so val must not be freed.
 func (v *Value) SetPropertyIndex(index int64, val *Value) {
 	v.Call("JS_SetPropertyUint32", v.Ctx(), v.Raw(), uint64(index), val.Raw())
 }
@@ -379,14 +390,15 @@ func (v *Value) ByteLen() int64 {
 	return v.GetPropertyStr("byteLength").Int64()
 }
 
-// ToByteArray returns the byte array of the ArrayBuffer.
+// ToByteArray returns a copy of the bytes of the ArrayBuffer.
 func (v *Value) ToByteArray() []byte {
-	v2 := v.Clone()
+	// The address belongs to the ArrayBuffer and must not be freed here.
+	addr, size := v.context.CallUnPack("QJS_GetArrayBuffer", v.Ctx(), v.Raw())
+	if addr == 0 || size == 0 {
+		return nil
+	}
 
-	result := v2.context.Call("QJS_GetArrayBuffer", v2.context.Raw(), v2.Raw())
-	defer result.Free()
-
-	return result.handle.Bytes()
+	return bytes.Clone(v.context.MemRead(addr, uint64(size)))
 }
 
 func (v *Value) Exception() error {
@@ -514,12 +526,19 @@ func (v *Value) Reject(args ...*Value) error {
 	return nil
 }
 
-func (v *Value) Await() (*Value, error) {
+// Await waits until the promise is settled and returns its result.
+// It takes ownership of the promise: v must not be used after this call, and
+// calling v.Free has no effect.
+func (v *Value) Await() (value *Value, err error) {
+	defer recoverFailure(&value, &err)
+
 	if !v.IsPromise() {
 		return nil, newInvalidJsInputErr("Promise", v)
 	}
 
-	result := v.Call("js_std_await", v.Ctx(), v.Raw())
+	raw := v.Raw()
+	v.handle.raw = 0
+	result := v.Call("QJS_Await", v.Ctx(), raw)
 
 	return normalizeJsValue(v.context, result)
 }

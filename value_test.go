@@ -435,7 +435,6 @@ func TestValuePropertyOperations(t *testing.T) {
 		defer obj.Free()
 
 		val := ctx.NewString("value")
-		defer val.Free()
 
 		obj.SetPropertyStr("prop", val)
 
@@ -453,7 +452,6 @@ func TestValuePropertyOperations(t *testing.T) {
 		defer key.Free()
 
 		val := ctx.NewString("value")
-		defer val.Free()
 
 		obj.SetProperty(key, val)
 
@@ -468,7 +466,6 @@ func TestValuePropertyOperations(t *testing.T) {
 		defer arr.Free()
 
 		val := ctx.NewString("value")
-		defer val.Free()
 
 		arr.SetPropertyIndex(0, val)
 
@@ -483,7 +480,6 @@ func TestValuePropertyOperations(t *testing.T) {
 		defer obj.Free()
 
 		val := ctx.NewString("value")
-		defer val.Free()
 
 		obj.SetPropertyStr("prop", val)
 
@@ -504,7 +500,6 @@ func TestValuePropertyOperations(t *testing.T) {
 		defer obj.Free()
 
 		val := ctx.NewString("value")
-		defer val.Free()
 
 		obj.SetPropertyStr("prop", val)
 		assert.True(t, obj.HasProperty("prop"))

@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
+
+	"github.com/tetratelabs/wazero"
 )
 
 const (
@@ -31,7 +35,13 @@ const (
 )
 
 type Option struct {
-	CWD               string
+	// CWD is the host directory that scripts see as "/". The default is the current
+	// working directory. Scripts can read, change and delete the files in it.
+	CWD string
+	// FS is used instead of CWD when it is set. Scripts can only read from it.
+	FS fs.FS
+	// DisableFilesystem gives scripts no access to files. CWD and FS are ignored.
+	DisableFilesystem bool
 	StartFunctionName string
 	Context           context.Context
 	// Enabling this option significantly increases evaluation time
@@ -40,13 +50,18 @@ type Option struct {
 	DisableBuildCache  bool
 	CacheDir           string
 	MemoryLimit        int
-	MaxStackSize       int
-	MaxExecutionTime   int
-	GCThreshold        int
-	QuickJSWasmBytes   []byte
-	ProxyFunction      any
-	Stdout             io.Writer
-	Stderr             io.Writer
+	// MaxStackSize is the stack size in bytes that JavaScript can use before a
+	// RangeError is thrown. The default is also the maximum, 1 MiB.
+	MaxStackSize int
+	// MaxExecutionTime is the time limit in milliseconds for each call into the
+	// runtime, such as Eval or Invoke. There is no limit by default. Time that is
+	// spent in Go functions counts, but these functions are not interrupted.
+	MaxExecutionTime int
+	GCThreshold      int
+	QuickJSWasmBytes []byte
+	ProxyFunction    any
+	Stdout           io.Writer
+	Stderr           io.Writer
 }
 
 // EvalOption configures JavaScript evaluation behavior in QuickJS context.
@@ -62,6 +77,7 @@ type EvalOption struct {
 	fileValue     *Value
 	codeValue     *Value
 	byteCodeValue *Value
+	optionHandle  *Handle
 }
 
 // EvalOptionFunc configures evaluation behavior using functional option pattern.
@@ -70,8 +86,9 @@ type EvalOptionFunc func(*EvalOption)
 // createEvalOption initializes default option with global scope and strict mode.
 func createEvalOption(c *Context, file string, flags ...EvalOptionFunc) *EvalOption {
 	evalOption := &EvalOption{
-		c:     c,
-		file:  file,
+		c: c,
+		// QuickJS only knows "/" as a path separator.
+		file:  filepath.ToSlash(file),
 		flags: JsEvalTypeGlobal | JsEvalFlagStrict,
 	}
 
@@ -186,7 +203,7 @@ func (o *EvalOption) Handle() (handle uint64) {
 	}
 
 	// Create QuickJS option struct via WASM call
-	option := o.c.Call(
+	o.optionHandle = o.c.runtime.Call(
 		"QJS_CreateEvalOption",
 		codeHandle,
 		byteCodeHandle,
@@ -195,22 +212,37 @@ func (o *EvalOption) Handle() (handle uint64) {
 		o.flags,
 	)
 
-	return option.Raw()
+	return o.optionHandle.Raw()
 }
 
-// Free releases QuickJS value handles to prevent memory leaks.
-// Must be called after Handle() to clean up WASM memory.
+// Free releases the WASM memory that Handle allocated.
 func (o *EvalOption) Free() {
-	if o.fileValue.Raw() != 0 {
-		o.c.Call("JS_FreeValue", o.c.Raw(), o.fileValue.Raw())
-	}
+	o.optionHandle.Free()
 
-	if o.codeValue != nil && o.codeValue.Raw() != 0 {
-		o.c.Call("JS_FreeValue", o.c.Raw(), o.codeValue.Raw())
+	for _, value := range []*Value{o.fileValue, o.codeValue, o.byteCodeValue} {
+		if value != nil {
+			value.handle.Free()
+		}
 	}
+}
 
-	if o.byteCodeValue != nil && o.byteCodeValue.Raw() != 0 {
-		o.c.Call("JS_FreeValue", o.c.Raw(), o.byteCodeValue.Raw())
+// moduleConfig returns the wazero configuration for the QuickJS module.
+func (o Option) moduleConfig() wazero.ModuleConfig {
+	config := wazero.NewModuleConfig().
+		WithStartFunctions(o.StartFunctionName).
+		WithSysWalltime().
+		WithSysNanotime().
+		WithSysNanosleep().
+		WithStdout(o.Stdout).
+		WithStderr(o.Stderr)
+
+	switch {
+	case o.DisableFilesystem:
+		return config
+	case o.FS != nil:
+		return config.WithFSConfig(wazero.NewFSConfig().WithFSMount(o.FS, "/"))
+	default:
+		return config.WithFSConfig(wazero.NewFSConfig().WithDirMount(o.CWD, "/"))
 	}
 }
 
@@ -221,7 +253,7 @@ func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option
 		option = options[0]
 	}
 
-	if option.CWD == "" {
+	if option.CWD == "" && option.FS == nil && !option.DisableFilesystem {
 		if option.CWD, err = os.Getwd(); err != nil {
 			return Option{}, fmt.Errorf("cannot get current working directory: %w", err)
 		}

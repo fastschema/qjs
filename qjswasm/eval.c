@@ -95,9 +95,8 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags, bool eva
                 return JS_Throw(ctx, JS_GetException(ctx));
             }
             module_val = JS_EvalFunction(ctx, obj);
-            if (JS_IsException(module_val))
+            if (JS_IsException(module_val)) // obj was consumed by JS_EvalFunction
             {
-                JS_FreeValue(ctx, obj);
                 if (is_file)
                     js_free(ctx, buf);
                 return JS_Throw(ctx, JS_GetException(ctx));
@@ -214,7 +213,7 @@ JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opa
         return js_module_loader_json(ctx, module_name);
     }
 
-    JSModuleDef *mod = js_module_loader(ctx, module_name, opaque);
+    JSModuleDef *mod = js_module_loader(ctx, module_name, opaque, JS_UNDEFINED);
     return mod;
 }
 
@@ -261,9 +260,9 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
 
     JSValue result = JS_EvalFunction(ctx, module_val);
     if (JS_IsPromise(result))
-        result = js_std_await(ctx, result);
+        result = QJS_Await(ctx, result);
 
-    js_std_loop(ctx);
+    qjs_loop(ctx);
     if (JS_IsException(result))
         return JS_Throw(ctx, JS_GetException(ctx));
 
@@ -301,9 +300,9 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
         return JS_Throw(ctx, JS_GetException(ctx));
 
     if (JS_IsPromise(result))
-        result = js_std_await(ctx, result);
+        result = QJS_Await(ctx, result);
 
-    js_std_loop(ctx);
+    qjs_loop(ctx);
     if (JS_HasException(ctx))
         return JS_Throw(ctx, JS_GetException(ctx));
 

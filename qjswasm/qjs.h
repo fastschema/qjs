@@ -28,16 +28,12 @@ int JS_DeletePropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx, int fl
 #endif
 #endif
 
-typedef struct TimeoutArgs
-{
-  time_t start;
-  time_t timeout;
-} TimeoutArgs;
-
-typedef struct
-{
-  uintptr_t fn;
-} InterruptHandler;
+/* Must match the stack-size linker option in qjswasm.cmake. */
+#define QJS_WASM_STACK_SIZE (1280 * 1024)
+/* The most that JavaScript can use. The rest is for C code that runs between two
+ * stack checks. wazero has its own limit for the native stack, which deep
+ * recursion reaches when this is more than about 2 MiB. */
+#define QJS_WASM_MAX_JS_STACK (1024 * 1024)
 
 typedef struct QJSEvalOptions
 {
@@ -61,7 +57,10 @@ char *append_suffix(const char *base, const char *suffix);
 bool input_is_file(QJSEvalOptions opts);
 void js_set_global_objs(JSContext *ctx);
 char *detect_entry_point(char *module_name);
-JSValue js_std_await(JSContext *ctx, JSValue obj);
+void qjs_set_execution_timeout(JSRuntime *rt, uint64_t timeout_ms);
+uint64_t *QJS_ExecDeadline(void);
+bool qjs_loop(JSContext *ctx);
+JSValue QJS_Await(JSContext *ctx, JSValue obj);
 void QJS_Free(QJSRuntime *qjs);
 void QJS_FreeValue(JSContext *ctx, JSValue val);
 JSValue QJS_CloneValue(JSContext *ctx, JSValue val);
@@ -70,11 +69,8 @@ JSRuntime *JS_GetRuntime(JSContext *ctx);
 
 JSValue InvokeFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JSValue InvokeAsyncFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-// void SetInterruptHandler(JSRuntime *rt, void *handlerArgs);
-// void SetExecuteTimeout(JSRuntime *rt, time_t timeout);
 
 // Headers for GO exported functions
-// int goInterruptHandler(JSRuntime *rt, void *handler);
 // JSValue goFunctionProxy(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv);
 // JSValue goAsyncFunctionProxy(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv);
 

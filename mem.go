@@ -230,12 +230,12 @@ func (m *Mem) ReadString(addr, maxlen uint32) (string, error) {
 	}
 
 	// Find null terminator
-	nullIndex := bytes.IndexByte(buf, StringTerminator)
-	if nullIndex < 0 {
+	str, _, found := bytes.Cut(buf, []byte{StringTerminator})
+	if !found {
 		return "", ErrNoNullTerminator
 	}
 
-	return string(buf[:nullIndex]), nil
+	return string(str), nil
 }
 
 // WriteString writes a null-terminated string to WebAssembly memory.

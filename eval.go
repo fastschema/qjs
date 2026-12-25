@@ -1,6 +1,8 @@
 package qjs
 
-func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
+func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
+	defer recoverFailure(&value, &err)
+
 	if file == "" {
 		return nil, ErrInvalidFileName
 	}
@@ -10,7 +12,6 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 	option := createEvalOption(c, file, flags...)
 
 	evalOptions := option.Handle()
-
 	defer option.Free()
 
 	result := c.Call("QJS_Load", c.Raw(), evalOptions)
@@ -18,7 +19,9 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 	return normalizeJsValue(c, result)
 }
 
-func eval(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
+func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
+	defer recoverFailure(&value, &err)
+
 	if file == "" {
 		return nil, ErrInvalidFileName
 	}
@@ -34,6 +37,8 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 }
 
 func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err error) {
+	defer recoverFailure(nil, &err)
+
 	option := createEvalOption(c, file, flags...)
 
 	evalOptions := option.Handle()
@@ -44,15 +49,10 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err er
 		return nil, err
 	}
 
-	defer result.Free()
+	// The result is a packed pointer, not a JS value.
+	defer result.handle.Free()
 
-	bytecodeBytes := result.Bytes()
-
-	// Bytecode: Create independent copy to avoid memory corruption
-	bytes := make([]byte, len(bytecodeBytes))
-	copy(bytes, bytecodeBytes)
-
-	return bytes, nil
+	return result.Bytes(), nil
 }
 
 func normalizeJsValue(c *Context, value *Value) (*Value, error) {
