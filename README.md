@@ -714,10 +714,12 @@ qjs.ToJSValue(ctx, goValue)             // Convert Go value to JS (auto-detects 
 
 ```go
 type Option struct {
-    CWD                string  // Working directory
-    MaxStackSize       int     // Stack size limit
+    CWD                string  // Host directory that scripts see as "/", default: working directory
+    FS                 fs.FS   // Read-only file system, used instead of CWD
+    DisableFilesystem  bool    // No file access for scripts
+    MaxStackSize       int     // Stack size limit in bytes, default and maximum: 1 MiB
     MemoryLimit        int     // Memory usage limit  
-    MaxExecutionTime   int     // Execution timeout
+    MaxExecutionTime   int     // Time limit in milliseconds for each call into the runtime
     GCThreshold        int     // GC trigger threshold
     CacheDir           string  // Compilation cache directory
 }
@@ -734,9 +736,10 @@ type Option struct {
 
 **Security**
 
-- **Complete filesystem isolation** (unless explicitly configured).
+- **File access is limited to one directory.** By default this is the working directory, and scripts can read, change and delete the files in it. Set `CWD` to another directory, use `FS` for a read-only file system, or set `DisableFilesystem` when you run code that you do not trust.
+- **Set `MemoryLimit` and `MaxExecutionTime`** for code that you do not trust. There is no limit by default.
 - **No network access** from JavaScript (unless explicitly allowed).
-- **Memory safe** - no buffer overflows.
+- **Contained memory** - QuickJS runs in WebAssembly and can not access the memory of the Go process.
 - **No CGO attack surface**.
 - **Deterministic resource cleanup**.
 
@@ -747,6 +750,9 @@ type Option struct {
 - Always call `rt.Close()` when done with runtime.
 - Don't free functions registered to global object.
 - Don't free object properties directly – free the entire object.
+- Don't free a value after you pass it to `SetProperty`, `SetPropertyStr` or `SetPropertyIndex` – the object owns it.
+- Don't use a promise after `Await()` – it is released, and `Free()` has no effect.
+- After an error that matches `qjs.ErrRuntimeUnusable`, the runtime can only be closed. `Pool.Put` does this for you.
 
 ```go
 // Correct pattern
