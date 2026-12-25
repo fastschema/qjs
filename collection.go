@@ -290,7 +290,7 @@ func (s *Set) ToArray() *Array {
 
 	array := s.context.NewArray()
 	s.ForEach(func(value *Value) {
-		array.Push(value.Clone())
+		array.Push(value)
 	})
 
 	return array

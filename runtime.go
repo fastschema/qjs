@@ -52,8 +52,16 @@ type Runtime struct {
 	// deadlinePtr is the address of the execution deadline in WASM memory.
 	// It is 0 when there is no execution time limit.
 	deadlinePtr uint32
-	// callDepth is the number of calls into the WASM module that are running.
-	callDepth atomic.Int32
+	// gate controls which goroutine can use the WASM instance.
+	gate *gate
+	// functions holds the WASM functions for each level of nested calls. A function
+	// must not be called again while it runs.
+	functions []map[string]api.Function
+	// unreachable holds the values that the garbage collector found.
+	unreachable unreachableValues
+	// collectedSize is the size of the WASM memory at the last garbage collection
+	// that collectArguments has started.
+	collectedSize uint32
 	// failure is the error that made the runtime unusable.
 	failure atomic.Pointer[error]
 }
@@ -152,7 +160,10 @@ func New(options ...Option) (_ *Runtime, err error) {
 		option:   option,
 		context:  &Context{Context: option.Context},
 		registry: proxyRegistry,
+		gate:     newGate(),
 	}
+	runtime.context.runtime = runtime
+	runtime.context.registryID = proxyRegistry.Register(runtime.context)
 	proxyRegistry.context = runtime.context
 
 	qjsBytes := wasmBytes
@@ -186,6 +197,12 @@ func New(options ...Option) (_ *Runtime, err error) {
 		NewFunctionBuilder().
 		WithFunc(option.ProxyFunction).
 		Export("jsFunctionProxy").
+		NewFunctionBuilder().
+		WithFunc(runtime.hostWait).
+		Export("jsWait").
+		NewFunctionBuilder().
+		WithFunc(func(_ context.Context, id uint64) { proxyRegistry.Unregister(id) }).
+		Export("jsReleaseGoValue").
 		Instantiate(option.Context); err != nil {
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
 	}
@@ -212,20 +229,17 @@ func (r *Runtime) FreeQJSRuntime() {
 		}
 	}()
 
-	if r.handle == nil || r.handle.raw == 0 {
-		panic(ErrRuntimeClosed)
-	}
+	r.begin()
+	defer r.gate.leave()
 
-	raw := r.handle.raw
-	r.handle.raw = 0
-	r.Call("QJS_Free", raw)
+	r.freeHeld()
 }
 
 // IsUsable returns false when the runtime is closed or when a call into the WASM
 // module was aborted, for example because its context was done. The state of
 // QuickJS is unknown after that, so such a runtime can only be closed.
 func (r *Runtime) IsUsable() bool {
-	return r != nil && r.handle != nil && r.handle.raw != 0 && r.failure.Load() == nil
+	return r != nil && r.failure.Load() == nil
 }
 
 // Mem returns the WebAssembly memory interface for this runtime.
@@ -239,32 +253,32 @@ func (r *Runtime) String() string {
 }
 
 // Close cleanly shuts down the runtime and frees all associated resources.
+// It waits until other goroutines have finished their calls.
 func (r *Runtime) Close() {
 	if r == nil {
 		return
 	}
 
-	// Free QJS runtime handle. After a failed call the memory is in an unknown
-	// state, so it is only released as a whole.
-	if r.IsUsable() {
-		r.FreeQJSRuntime()
-	}
+	r.gate.enter()
+	defer r.gate.leave()
 
-	r.handle = nil
+	// After a failed call the memory is in an unknown state, so it is only released
+	// as a whole.
+	if r.failure.Load() == nil {
+		func() {
+			// The runtime is closed anyway.
+			defer func() { _ = recover() }()
+
+			r.freeHeld()
+		}()
+	}
 
 	r.closeWazero()
+	r.registry.Clear()
+	r.unreachable.take()
 
-	// Clear references
-	if r.context != nil {
-		r.context = nil
-	}
-
-	if r.registry != nil {
-		r.registry.Clear()
-		r.registry = nil
-	}
-
-	// Clear function references
+	r.context = nil
+	r.functions = nil
 	r.malloc = nil
 	r.free = nil
 	r.mem = nil
@@ -306,14 +320,10 @@ func (r *Runtime) CallUnPack(name string, args ...uint64) (uint32, uint32) {
 
 // Malloc allocates memory in the WebAssembly linear memory and return a pointer to it.
 func (r *Runtime) Malloc(size uint64) uint64 {
-	r.panicIfFailed()
+	r.begin()
+	defer r.end()
 
-	ptrs, err := r.malloc.Call(r.context, size)
-	if err != nil {
-		panic(r.fail("failed to allocate memory", err))
-	}
-
-	return ptrs[0]
+	return r.mallocHeld(size)
 }
 
 // FreeHandle releases memory allocated in WebAssembly linear memory.
@@ -323,19 +333,23 @@ func (r *Runtime) FreeHandle(ptr uint64) {
 		return
 	}
 
-	if _, err := r.free.Call(r.context, ptr); err != nil {
-		panic(r.fail("failed to free memory", err))
+	if !r.tryBegin() {
+		return
 	}
+	defer r.end()
+
+	r.freeMemoryHeld(ptr)
 }
 
 // FreeJsValue frees a JavaScript value in the QuickJS runtime.
 func (r *Runtime) FreeJsValue(val uint64) {
 	// The whole memory is released when a failed runtime is closed.
-	if r.failure.Load() != nil {
+	if !isRefCounted(val) || r.failure.Load() != nil || !r.tryBegin() {
 		return
 	}
+	defer r.end()
 
-	r.Call("QJS_FreeValue", r.context.Raw(), val)
+	r.exec("QJS_FreeValue", r.context.Raw(), val)
 }
 
 // NewBytesHandle creates a handle for byte data in WebAssembly memory.
@@ -344,23 +358,18 @@ func (r *Runtime) NewBytesHandle(b []byte) *Handle {
 		return nil
 	}
 
-	ptr := r.Malloc(uint64(len(b)))
-	r.mem.MustWrite(uint32(ptr), b)
+	r.begin()
+	defer r.end()
 
-	return NewHandle(r, ptr)
+	return NewHandle(r, r.copyHeld(string(b)))
 }
 
 // NewStringHandle creates a handle for string data with null termination.
 func (r *Runtime) NewStringHandle(v string) *Handle {
-	// Allocate len+1 for null terminator
-	ptr := r.Malloc(uint64(len(v) + 1))
+	r.begin()
+	defer r.end()
 
-	// Write string data
-	r.mem.MustWrite(uint32(ptr), []byte(v))
-	// Add null terminator
-	r.mem.MustWrite(uint32(ptr)+uint32(len(v)), []byte{0})
-
-	return NewHandle(r, ptr)
+	return NewHandle(r, r.copyHeld(v))
 }
 
 // closeWazero closes the wazero runtime. It owns the QuickJS module and the host
@@ -388,7 +397,10 @@ func (r *Runtime) closeWazero() {
 // rejects the shared module. The module is then compiled again, which is slower
 // but still uses the cached machine code.
 func (r *Runtime) instantiate(shared wazero.CompiledModule, qjsBytes []byte) (err error) {
-	ctx, config := r.option.Context, r.option.moduleConfig()
+	r.gate.enter()
+	defer r.gate.leave()
+
+	ctx, config := r.option.Context, r.option.moduleConfig(r.gate.sleep)
 
 	if shared != nil && !compilePerRuntime.Load() {
 		if r.module, err = r.wrt.InstantiateModule(ctx, shared, config); err == nil {
@@ -416,7 +428,7 @@ func (r *Runtime) instantiate(shared wazero.CompiledModule, qjsBytes []byte) (er
 func (r *Runtime) initializeRuntime() {
 	r.malloc = r.module.ExportedFunction("malloc")
 	r.free = r.module.ExportedFunction("free")
-	r.mem = &Mem{mem: r.module.Memory()}
+	r.mem = &Mem{mem: r.module.Memory(), gate: r.gate}
 	r.handle = r.Call(
 		"New_QJS",
 		uint64(r.option.MemoryLimit),
@@ -426,7 +438,7 @@ func (r *Runtime) initializeRuntime() {
 	)
 
 	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
-	r.context.runtime = r
+	r.context.global = r.context.Call("JS_GetGlobalObject", r.context.Raw())
 
 	if r.option.MaxExecutionTime > 0 {
 		r.deadlinePtr = uint32(r.call("QJS_ExecDeadline"))
@@ -443,12 +455,6 @@ func (r *Runtime) fail(message string, cause error) error {
 	r.failure.CompareAndSwap(nil, &err)
 
 	return err
-}
-
-func (r *Runtime) panicIfFailed() {
-	if failure := r.failure.Load(); failure != nil {
-		panic(*failure)
-	}
 }
 
 // recoverFailure turns the panic of a failed WASM call into an error.
@@ -469,32 +475,6 @@ func recoverFailure(value **Value, err *error) {
 	default:
 		panic(r)
 	}
-}
-
-func (r *Runtime) call(name string, args ...uint64) uint64 {
-	fn := r.module.ExportedFunction(name)
-	if fn == nil {
-		panic(fmt.Errorf("WASM function %s not found", name))
-	}
-
-	r.panicIfFailed()
-
-	// The execution time limit applies to the outermost call.
-	if r.callDepth.Add(1) == 1 && r.deadlinePtr != 0 {
-		r.mem.mem.WriteUint64Le(r.deadlinePtr, 0)
-	}
-	defer r.callDepth.Add(-1)
-
-	results, err := fn.Call(r.context, args...)
-	if err != nil {
-		panic(r.fail("failed to call "+name, err))
-	}
-
-	if len(results) == 0 {
-		return 0
-	}
-
-	return results[0]
 }
 
 // Pool manages a collection of reusable QuickJS runtimes.
@@ -576,7 +556,7 @@ func (p *Pool) Put(rt *Runtime) {
 
 // prepareRuntimeForUse prepares a pooled runtime for use.
 func (p *Pool) prepareRuntimeForUse(rt *Runtime) *Runtime {
-	if rt != nil && rt.handle != nil {
+	if rt.IsUsable() {
 		rt.Call("QJS_UpdateStackTop", rt.handle.raw)
 	}
 

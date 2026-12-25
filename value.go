@@ -1,10 +1,11 @@
 package qjs
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"runtime"
 	"time"
 	"unsafe"
 )
@@ -74,10 +75,7 @@ func (a Atom) Free() {
 }
 
 func (a Atom) String() string {
-	result := a.context.Call("QJS_AtomToCString", a.context.Raw(), a.Raw())
-	defer result.handle.Free()
-
-	return result.handle.String()
+	return a.context.stringOf("QJS_AtomToCString", a.Raw())
 }
 
 func (a Atom) ToValue() *Value {
@@ -112,6 +110,8 @@ func (v *Value) Ctx() uint64 {
 }
 
 func (v *Value) Call(name string, args ...uint64) *Value {
+	defer runtime.KeepAlive(v)
+
 	return v.context.Call(name, args...)
 }
 
@@ -119,96 +119,30 @@ func (v *Value) Clone() *Value {
 	return v.Call("QJS_CloneValue", v.Ctx(), v.Raw())
 }
 
+// Type returns the name of the type of the value.
 func (v *Value) Type() string {
-	// Check Symbol first, as it is a special case
-	if v.IsSymbol() {
-		return "Symbol"
-	}
+	kind := v.kind()
 
-	if v.IsQJSProxyValue() {
-		return "QJSProxyValue"
-	}
-
-	if v.IsNaN() {
-		return "NaN"
-	}
-
-	if v.IsInfinity() {
-		return "Infinity"
-	}
-
-	if v.IsBigInt() {
-		return "BigInt"
-	}
-
-	if v.IsNumber() {
-		return "Number"
-	}
-
-	if v.IsDate() {
-		return "Date"
-	}
-
-	if v.IsBool() {
-		return "Boolean"
-	}
-
-	if v.IsNull() {
-		return "Null"
-	}
-
-	if v.IsUndefined() {
-		return "Undefined"
-	}
-
-	if v.IsUninitialized() {
-		return "Uninitialized"
-	}
-
-	if v.IsString() {
-		return "String"
-	}
-
-	if v.IsError() {
-		return "Error"
-	}
-
-	if v.IsArray() {
-		return "Array"
-	}
-
-	if v.IsMap() {
-		return "Map"
-	}
-
-	if v.IsSet() {
-		return "Set"
-	}
-
-	// Check Promise before Function and Constructor.
-	if v.IsPromise() {
-		return "Promise"
-	}
-
-	// Check Constructor before Function.
-	if v.IsConstructor() {
-		name := v.GetPropertyStr("name")
-		defer name.Free()
-
-		constructorName := ""
-		if name.IsString() && name.String() != "" {
-			constructorName = " " + name.String()
+	switch kind {
+	case kindNumber:
+		switch {
+		case v.IsNaN():
+			return "NaN"
+		case v.IsInfinity():
+			return "Infinity"
 		}
-
-		return "Constructor" + constructorName
+	case kindFunction:
+		if v.IsConstructor() {
+			return "Constructor" + v.constructorName()
+		}
+	case kindOther:
+		if v.IsUninitialized() {
+			return "Uninitialized"
+		}
 	}
 
-	if v.IsFunction() {
-		return "Function"
-	}
-
-	if v.IsByteArray() {
-		return "ArrayBuffer"
+	if name, ok := kindNames[kind]; ok {
+		return name
 	}
 
 	return "unknown"
@@ -233,44 +167,14 @@ func (v *Value) GetOwnPropertyNames() (_ []string, err error) {
 }
 
 func (v *Value) GetOwnProperties() []OwnProperty {
-	// The packed pointer owns the entries.
-	packed := v.context.runtime.Call("QJS_GetOwnPropertyNames", v.Ctx(), v.Raw())
-	defer packed.Free()
+	properties, _ := v.ownProperties("QJS_GetOwnPropertyNames")
 
-	ptr, entriesCount := v.context.runtime.mem.UnpackPtr(packed.raw)
-	if entriesCount == 0 {
-		return []OwnProperty{}
-	}
-
-	// Block size: number of entries * sizeof(JSPropertyEnum)
-	blockSize := entriesCount * jsPropertyEnumSize
-	entriesData := v.context.MemRead(ptr, uint64(blockSize))
-
-	// SAFETY: This converts C memory layout to Go structs.
-	// The memory comes from QJS C code and matches JSPropertyEnum layout.
-	// This is safe because:
-	// 1. Memory size is validated (size * jsPropertyEnumSize)
-	// 2. JSPropertyEnum layout matches C struct layout
-	// 3. The memory is released when this function returns
-	entries := unsafe.Slice((*JSPropertyEnum)(unsafe.Pointer(&entriesData[0])), entriesCount)
-
-	property := make([]OwnProperty, len(entries))
-
-	for i, entry := range entries {
-		property[i].isEnumerable = entry.isEnumerable
-		property[i].atom = Atom{
-			context: v.context,
-			Value: v.context.NewValue(NewHandle(
-				v.context.runtime,
-				uint64(entry.atom),
-			)),
-		}
-	}
-
-	return property
+	return properties
 }
 
 func (v *Value) GetProperty(name *Value) *Value {
+	defer runtime.KeepAlive(name)
+
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
 	defer func() { v.Call("JS_FreeAtom", v.Ctx(), atom.Raw()) }()
 
@@ -280,28 +184,33 @@ func (v *Value) GetProperty(name *Value) *Value {
 // SetProperty sets the value of the property with the given name.
 // It takes ownership of val, so val must not be freed. The name is not consumed.
 func (v *Value) SetProperty(name, val *Value) {
+	defer runtime.KeepAlive(name)
+
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
 	defer func() { v.Call("JS_FreeAtom", v.Ctx(), atom.Raw()) }()
 
+	val.handle.disown()
 	v.Call("JS_SetProperty", v.Ctx(), v.Raw(), atom.Raw(), val.Raw())
 }
 
 // GetPropertyStr returns the value of the property with the given name.
+// The value must be freed.
 func (v *Value) GetPropertyStr(name string) *Value {
-	nameVal := v.context.runtime.NewStringHandle(name)
-	defer nameVal.Free()
+	defer runtime.KeepAlive(v)
 
-	return v.Call("JS_GetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw())
+	raw := v.context.runtime.callWithString("QJS_GetPropertyStrLen", 2, name, v.Ctx(), v.Raw())
+
+	return v.context.NewValue(NewHandle(v.context.runtime, raw))
 }
 
 // SetPropertyStr sets the value of the property with the given name.
 // It takes ownership of val, so val must not be freed.
 func (v *Value) SetPropertyStr(name string, val *Value) {
 	if val != nil {
-		nameVal := v.context.runtime.NewStringHandle(name)
-		defer nameVal.Free()
+		defer runtime.KeepAlive(v)
 
-		v.Call("JS_SetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw(), val.Raw())
+		val.handle.disown()
+		v.context.runtime.callWithString("QJS_SetPropertyStrLen", 2, name, v.Ctx(), v.Raw(), val.Raw())
 	}
 }
 
@@ -357,18 +266,13 @@ func (v *Value) InvokeJS(fname string, args ...*Value) (value *Value, err error)
 		return v.NewUndefined(), fmt.Errorf("JS property '%s' is not a function", fname)
 	}
 
-	argc, argvPtr := createJsCallArgs(v.context, args...)
-	defer v.context.FreeHandle(argvPtr)
-
-	jsCallArgs := []uint64{v.Ctx(), fn.Raw(), v.Raw(), argc, argvPtr}
-	result := v.Call("QJS_Call", jsCallArgs...)
-
-	return normalizeJsValue(v.context, result)
+	return v.context.Invoke(fn, v, args...)
 }
 
 // SetPropertyIndex sets the value of the property with the given index.
 // It takes ownership of val, so val must not be freed.
 func (v *Value) SetPropertyIndex(index int64, val *Value) {
+	val.handle.disown()
 	v.Call("JS_SetPropertyUint32", v.Ctx(), v.Raw(), uint64(index), val.Raw())
 }
 
@@ -387,101 +291,111 @@ func (v *Value) Len() int64 {
 
 // ByteLen returns the length of the ArrayBuffer.
 func (v *Value) ByteLen() int64 {
-	return v.GetPropertyStr("byteLength").Int64()
+	l := v.GetPropertyStr("byteLength")
+	defer l.Free()
+
+	return l.Int64()
 }
 
 // ToByteArray returns a copy of the bytes of the ArrayBuffer.
 func (v *Value) ToByteArray() []byte {
-	// The address belongs to the ArrayBuffer and must not be freed here.
-	addr, size := v.context.CallUnPack("QJS_GetArrayBuffer", v.Ctx(), v.Raw())
-	if addr == 0 || size == 0 {
+	defer runtime.KeepAlive(v)
+
+	data, exception := v.context.runtime.callString("QJS_GetArrayBuffer", v.Ctx(), v.Raw())
+	if exception != nil {
+		exception.Free()
+
 		return nil
 	}
 
-	return bytes.Clone(v.context.MemRead(addr, uint64(size)))
+	if data == "" {
+		return nil
+	}
+
+	return []byte(data)
 }
 
+// Exception returns the value as an error, with the stack if it has one.
 func (v *Value) Exception() error {
 	cause := v.String()
 
-	stack := v.GetPropertyStr("stack")
+	stack, err := v.getProperty("stack")
+	if err != nil {
+		return errors.New(cause)
+	}
 	defer stack.Free()
 
-	if stack.IsUndefined() {
+	if !stack.IsString() {
 		return errors.New(cause)
 	}
 
-	stackStr := stack.String()
-
-	return errors.New(cause + "\n" + stackStr)
+	return errors.New(cause + "\n" + stack.String())
 }
 
 func (v *Value) IsNumber() bool {
-	return v.Call("QJS_IsNumber", v.Raw()).handle.Bool()
+	return v.kind() == kindNumber
 }
 
+// IsNaN returns true if the value is the number NaN.
 func (v *Value) IsNaN() bool {
-	return v.String() == "NaN"
+	return rawTag(v.Raw()) == tagFloat64 && math.IsNaN(v.Float64())
 }
 
+// IsInfinity returns true if the value is the number Infinity.
 func (v *Value) IsInfinity() bool {
-	return v.String() == "Infinity"
+	return rawTag(v.Raw()) == tagFloat64 && math.IsInf(v.Float64(), 1)
 }
 
 func (v *Value) IsBigInt() bool {
-	return v.Call("QJS_IsBigInt", v.Raw()).handle.Bool()
+	return v.kind() == kindBigInt
 }
 
 func (v *Value) IsDate() bool {
-	return v.Call("JS_IsDate", v.Raw()).handle.Bool()
+	return v.kind() == kindDate
 }
 
 func (v *Value) IsBool() bool {
-	return v.Call("QJS_IsBool", v.Raw()).handle.Bool()
+	return v.kind() == kindBool
 }
 
 func (v *Value) IsNull() bool {
-	return v.Call("QJS_IsNull", v.Raw()).handle.Bool()
+	return v.kind() == kindNull
 }
 
 func (v *Value) IsUndefined() bool {
-	return v.Call("QJS_IsUndefined", v.Raw()).handle.Bool()
+	return v.kind() == kindUndefined
 }
 
-// func (v *Value) IsException() bool {
-// 	return v.Call("QJS_IsException", v.Raw()).handle.Bool()
-// }
-
 func (v *Value) IsUninitialized() bool {
-	return v.Call("QJS_IsUninitialized", v.Raw()).handle.Bool()
+	return rawTag(v.Raw()) == tagUninitialized
 }
 
 func (v *Value) IsString() bool {
-	return v.Call("QJS_IsString", v.Raw()).handle.Bool()
+	return v.kind() == kindString
 }
 
 func (v *Value) IsSymbol() bool {
-	return v.Call("QJS_IsSymbol", v.Raw()).handle.Bool()
+	return v.kind() == kindSymbol
 }
 
 func (v *Value) IsQJSProxyValue() bool {
-	return v.IsObject() && v.IsGlobalInstanceOf("QJS_PROXY_VALUE")
+	return v.kind() == kindProxyValue
 }
 
 func (v *Value) IsObject() bool {
-	return v.Call("QJS_IsObject", v.Raw()).handle.Bool()
+	return rawTag(v.Raw()) == tagObject
 }
 
 func (v *Value) IsArray() bool {
-	return v.Call("QJS_IsArray", v.Raw()).handle.Bool()
+	return v.kind() == kindArray
 }
 
 func (v *Value) IsError() bool {
-	return v.Call("QJS_IsError", v.Ctx(), v.Raw()).handle.Bool()
+	return v.kind() == kindError
 }
 
 func (v *Value) IsFunction() bool {
-	return v.Call("QJS_IsFunction", v.Ctx(), v.Raw()).handle.Bool()
+	return v.kind() == kindFunction
 }
 
 func (v *Value) IsConstructor() bool {
@@ -489,14 +403,16 @@ func (v *Value) IsConstructor() bool {
 }
 
 func (v *Value) IsPromise() bool {
-	return v.Call("QJS_IsPromise", v.Ctx(), v.Raw()).handle.Bool()
+	return v.kind() == kindPromise
 }
 
 // Resolve resolves a promise with the given arguments.
 // This method is intended for use with Go function bindings (this.Promise() in async Go functions).
 // It will NOT work with native JavaScript promises created via "new Promise()".
 // For native JS promises, use direct function calls or Promise.withResolvers instead.
-func (v *Value) Resolve(args ...*Value) error {
+func (v *Value) Resolve(args ...*Value) (err error) {
+	defer recoverFailure(nil, &err)
+
 	if v.IsPromise() {
 		result, err := v.InvokeJS("resolve", args...)
 		if err != nil {
@@ -513,7 +429,9 @@ func (v *Value) Resolve(args ...*Value) error {
 // This method is intended for use with Go function bindings (this.Promise() in async Go functions).
 // It will NOT work with native JavaScript promises created via "new Promise()".
 // For native JS promises, use direct function calls or Promise.withResolvers instead.
-func (v *Value) Reject(args ...*Value) error {
+func (v *Value) Reject(args ...*Value) (err error) {
+	defer recoverFailure(nil, &err)
+
 	if v.IsPromise() {
 		result, err := v.InvokeJS("reject", args...)
 		if err != nil {
@@ -538,19 +456,16 @@ func (v *Value) Await() (value *Value, err error) {
 
 	raw := v.Raw()
 	v.handle.raw = 0
-	result := v.Call("QJS_Await", v.Ctx(), raw)
 
-	return normalizeJsValue(v.context, result)
+	return v.context.callJS("QJS_Await", v.Ctx(), raw)
 }
 
 func (v *Value) IsMap() bool {
-	return v.IsObject() && v.IsGlobalInstanceOf("Map") ||
-		v.String() == "[object Map]"
+	return v.kind() == kindMap
 }
 
 func (v *Value) IsSet() bool {
-	return v.IsObject() && v.IsGlobalInstanceOf("Set") ||
-		v.String() == "[object Set]"
+	return v.kind() == kindSet
 }
 
 // IsGlobalInstanceOf checks if the value is an instance of the given global constructor.
@@ -558,7 +473,7 @@ func (v *Value) IsGlobalInstanceOf(name string) bool {
 	ctor := v.context.Global().GetPropertyStr(name)
 	defer ctor.Free()
 
-	if ctor.IsUndefined() {
+	if !ctor.IsObject() {
 		return false
 	}
 
@@ -569,8 +484,7 @@ func (v *Value) IsGlobalInstanceOf(name string) bool {
 
 // IsByteArray return true if the value is array buffer.
 func (v *Value) IsByteArray() bool {
-	return v.IsObject() && v.IsGlobalInstanceOf("ArrayBuffer") ||
-		v.String() == "[object ArrayBuffer]"
+	return v.kind() == kindArrayBuffer
 }
 
 // Object returns the object value of the value.
@@ -578,57 +492,49 @@ func (v *Value) Object() *Value {
 	return v.Call("JS_ToObject", v.Ctx(), v.Raw())
 }
 
-// ForEach iterates over the properties of the object and calls the given function for each property.
+// ForEach calls the given function for each property that Object.keys returns.
+// The key and the value are freed after the call, except for functions.
 func (v *Value) ForEach(fn func(key *Value, value *Value)) {
 	if !v.IsObject() {
 		return
 	}
 
-	props := v.GetOwnProperties()
-	for _, prop := range props {
-		key := prop.atom
-
-		keyValue := key.ToValue()
-		if keyValue.String() == "length" {
-			keyValue.Free()
-
-			continue // Skip the length property
+	_ = v.eachProperty(func(key, value *Value) bool {
+		if value.IsFunction() {
+			value = value.keep()
 		}
 
-		value := v.GetProperty(keyValue)
-		fn(keyValue, value)
-		key.Free()
+		fn(key, value)
 
-		if !value.IsFunction() {
-			value.Free()
-		}
-	}
+		return true
+	})
 }
 
 func (v *Value) Bytes() []byte {
 	return v.handle.Bytes()
 }
 
+// String returns the value as a string, like String(value) in JavaScript.
+// An object that can not be converted is "[object Object]".
 func (v *Value) String() string {
-	result := v.Call("QJS_ToCString", v.Ctx(), v.Raw())
-	defer result.handle.Free()
+	defer runtime.KeepAlive(v)
 
-	return result.handle.String()
+	return v.context.stringOf("QJS_ToDisplayString", v.Raw())
 }
 
 // JSONStringify returns the JSON string representation of the value.
 func (v *Value) JSONStringify() (_ string, err error) {
-	defer func() {
-		r := AnyToError(recover())
-		if r != nil {
-			err = fmt.Errorf("failed to stringify JS value: %w", r)
-		}
-	}()
+	defer recoverFailure(nil, &err)
+	defer runtime.KeepAlive(v)
 
-	result := v.Call("QJS_JSONStringify", v.Ctx(), v.Raw())
-	defer result.handle.Free()
+	text, exception := v.context.runtime.callString("QJS_JSONStringify", v.Ctx(), v.Raw())
+	if exception != nil {
+		defer exception.Free()
 
-	return result.handle.String(), nil
+		return "", fmt.Errorf("failed to stringify JS value: %w", exception.Exception())
+	}
+
+	return text, nil
 }
 
 // DateTime returns the date value of the value.
@@ -644,19 +550,12 @@ func (v *Value) DateTime(tzs ...string) *time.Time {
 		return nil
 	}
 
-	epochValue := v.Call("QJS_ToEpochTime", v.Ctx(), v.Raw())
-	defer epochValue.Free()
-
-	epoch := epochValue.handle.Float64()
-
-	// Check for NaN which indicates an invalid Date
-	// Note: NaN != NaN is true, so this checks for NaN
-	if epoch != epoch {
+	t, ok := v.epochTime()
+	if !ok {
 		return nil
 	}
 
-	epochNs := int64(epoch * 1e6)
-	t := time.Unix(0, epochNs).In(loc)
+	t = t.In(loc)
 
 	return &t
 }
@@ -734,6 +633,8 @@ func (v *Value) CallConstructor(args ...*Value) *Value {
 	if !v.IsConstructor() {
 		return v.context.NewError(ErrObjectNotAConstructor)
 	}
+
+	defer runtime.KeepAlive(args)
 
 	argc, argvPtr := createJsCallArgs(v.context, args...)
 	defer v.context.FreeHandle(argvPtr)

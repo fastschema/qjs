@@ -3,7 +3,6 @@ package qjs
 import (
 	"bytes"
 	"math"
-	"sync"
 
 	"github.com/tetratelabs/wazero/api"
 )
@@ -11,8 +10,8 @@ import (
 // Mem provides a safe interface for WebAssembly memory operations.
 // It wraps the underlying wazero api.Memory with bounds checking and error handling.
 type Mem struct {
-	mu  sync.Mutex
-	mem api.Memory
+	mem  api.Memory
+	gate *gate
 }
 
 // Size returns the current size of the WebAssembly memory in bytes.
@@ -31,10 +30,9 @@ func (m *Mem) UnpackPtr(packedPtr uint64) (uint32, uint32) {
 		return 0, 0
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.hold()()
 
-	packedBytes, err := m.Read(uint32(packedPtr), PackedPtrSize)
+	packedBytes, err := m.read(uint32(packedPtr), PackedPtrSize)
 	if err != nil {
 		panic(err)
 	}
@@ -54,24 +52,11 @@ func (m *Mem) UnpackPtr(packedPtr uint64) (uint32, uint32) {
 
 // Read extracts bytes from WebAssembly memory at the specified address.
 // Performs comprehensive validation and bounds checking.
+// The bytes are not a copy: they are only valid until the runtime is used again.
 func (m *Mem) Read(addr uint32, size uint64) ([]byte, error) {
-	err := m.validateMemoryAccess(addr, size)
-	if err != nil {
-		return nil, err
-	}
+	defer m.hold()()
 
-	if size == 0 {
-		return []byte{}, nil
-	}
-
-	sizeU32 := uint32(size)
-
-	buf, ok := m.mem.Read(addr, sizeU32)
-	if !ok {
-		return nil, ErrIndexOutOfRange
-	}
-
-	return buf, nil
+	return m.read(addr, size)
 }
 
 // MustRead is like Read but panics on error.
@@ -87,10 +72,10 @@ func (m *Mem) MustRead(addr uint32, size uint64) []byte {
 // Write copies the contents of byte slice b to WebAssembly memory starting at the given address.
 // Uses Read to validate address and bounds before writing.
 func (m *Mem) Write(addr uint32, b []byte) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// Validates address and bounds through Read call
-	buf, err := m.Read(addr, uint64(len(b)))
+	defer m.hold()()
+
+	// Validates address and bounds through read call
+	buf, err := m.read(addr, uint64(len(b)))
 	if err != nil {
 		return err
 	}
@@ -115,6 +100,8 @@ func (m *Mem) ReadUint8(ptr uint32) (uint8, error) {
 		return 0, err
 	}
 
+	defer m.hold()()
+
 	v, ok := m.mem.ReadByte(ptr)
 	if !ok {
 		return 0, ErrIndexOutOfRange
@@ -130,6 +117,8 @@ func (m *Mem) ReadUint32(ptr uint32) (uint32, error) {
 		return 0, err
 	}
 
+	defer m.hold()()
+
 	v, ok := m.mem.ReadUint32Le(ptr)
 	if !ok {
 		return 0, ErrIndexOutOfRange
@@ -144,6 +133,8 @@ func (m *Mem) ReadUint64(ptr uint32) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+
+	defer m.hold()()
 
 	v, ok := m.mem.ReadUint64Le(ptr)
 	if !ok {
@@ -170,6 +161,8 @@ func (m *Mem) WriteUint8(ptr uint32, v uint8) error {
 		return err
 	}
 
+	defer m.hold()()
+
 	if ok := m.mem.WriteByte(ptr, v); !ok {
 		return ErrIndexOutOfRange
 	}
@@ -184,6 +177,8 @@ func (m *Mem) WriteUint32(ptr uint32, v uint32) error {
 		return err
 	}
 
+	defer m.hold()()
+
 	if ok := m.mem.WriteUint32Le(ptr, v); !ok {
 		return ErrIndexOutOfRange
 	}
@@ -197,6 +192,8 @@ func (m *Mem) WriteUint64(ptr uint32, v uint64) error {
 	if err != nil {
 		return err
 	}
+
+	defer m.hold()()
 
 	if ok := m.mem.WriteUint64Le(ptr, v); !ok {
 		return ErrIndexOutOfRange
@@ -222,6 +219,8 @@ func (m *Mem) ReadString(addr, maxlen uint32) (string, error) {
 		return "", nil
 	}
 
+	defer m.hold()()
+
 	readLen := m.calculateSafeReadLength(addr, maxlen)
 
 	buf, ok := m.mem.Read(addr, readLen)
@@ -243,8 +242,10 @@ func (m *Mem) ReadString(addr, maxlen uint32) (string, error) {
 func (m *Mem) WriteString(ptr uint32, s string) error {
 	size := uint64(len(s) + 1) // +1 for null terminator
 
-	// Validates address and bounds through Read call
-	buf, err := m.Read(ptr, size)
+	defer m.hold()()
+
+	// Validates address and bounds through read call
+	buf, err := m.read(ptr, size)
 	if err != nil {
 		return err
 	}
@@ -260,12 +261,14 @@ func (m *Mem) WriteString(ptr uint32, s string) error {
 func (m *Mem) StringFromPackedPtr(ptr uint64) string {
 	addr, size := m.UnpackPtr(ptr)
 
-	str, err := m.ReadString(addr, size)
+	defer m.hold()()
+
+	str, err := m.read(addr, uint64(size))
 	if err != nil {
 		panic(err)
 	}
 
-	return str
+	return string(str)
 }
 
 // validatePointer checks if a pointer is valid (non-null).
@@ -315,4 +318,24 @@ func (m *Mem) calculateSafeReadLength(addr, maxlen uint32) uint32 {
 	}
 
 	return maxlen + 1
+}
+
+func (m *Mem) read(addr uint32, size uint64) ([]byte, error) {
+	err := m.validateMemoryAccess(addr, size)
+	if err != nil {
+		return nil, err
+	}
+
+	if size == 0 {
+		return []byte{}, nil
+	}
+
+	sizeU32 := uint32(size)
+
+	buf, ok := m.mem.Read(addr, sizeU32)
+	if !ok {
+		return nil, ErrIndexOutOfRange
+	}
+
+	return buf, nil
 }

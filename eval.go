@@ -14,9 +14,7 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 	evalOptions := option.Handle()
 	defer option.Free()
 
-	result := c.Call("QJS_Load", c.Raw(), evalOptions)
-
-	return normalizeJsValue(c, result)
+	return c.callJS("QJS_Load", c.Raw(), evalOptions)
 }
 
 func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
@@ -31,9 +29,7 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 	evalOptions := option.Handle()
 	defer option.Free()
 
-	result := c.Call("QJS_Eval", c.Raw(), evalOptions)
-
-	return normalizeJsValue(c, result)
+	return c.callJS("QJS_Eval", c.Raw(), evalOptions)
 }
 
 func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err error) {
@@ -44,30 +40,16 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err er
 	evalOptions := option.Handle()
 	defer option.Free()
 
-	result := c.Call("QJS_Compile2", c.Raw(), evalOptions)
-	if result, err = normalizeJsValue(c, result); err != nil {
-		return nil, err
-	}
-
 	// The result is a packed pointer, not a JS value.
-	defer result.handle.Free()
+	raw, exception := c.runtime.callAndCatch("QJS_Compile2", isNullPtr, c.Raw(), evalOptions)
+	if exception != nil {
+		defer exception.Free()
 
-	return result.Bytes(), nil
-}
-
-func normalizeJsValue(c *Context, value *Value) (*Value, error) {
-	hasException := c.HasException()
-	if hasException {
-		value.Free()
-
-		return nil, c.Exception()
+		return nil, exception.Exception()
 	}
 
-	if value.IsError() {
-		defer value.Free()
+	handle := NewHandle(c.runtime, raw)
+	defer handle.Free()
 
-		return nil, value.Exception()
-	}
-
-	return value, nil
+	return handle.Bytes(), nil
 }

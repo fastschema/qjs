@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 
 	"github.com/tetratelabs/wazero/api"
@@ -132,6 +133,13 @@ type JsFunctionProxy = func(
 	argv uint32,
 ) (rs uint64)
 
+// goFunction is the registry entry of a function that scripts can call.
+type goFunction struct {
+	call Function
+	// value is the Go value that was converted to the function, if there is one.
+	value any
+}
+
 // createFuncProxyWithRegistry creates a WASM function proxy that bridges JavaScript function calls to Go functions.
 // It handles parameter extraction, error recovery, and result conversion between JS and Go.
 func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
@@ -142,51 +150,130 @@ func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
 		thisVal uint64,
 		argc uint32,
 		argv uint32,
-	) (rs uint64) {
+	) uint64 {
+		r := registry.context.runtime
+		// Nested calls must not use the functions of the calls that wait for this one.
+		depth := r.gate.depth
+		level := depth + 1
+		r.gate.level = level
+
+		defer func() { r.gate.level = depth }()
+
 		goFunc, this, err := getProxyFuncParams(registry, module.Memory(), thisVal, argc, argv)
 		if err != nil {
-			return registry.context.ThrowError(err).Raw()
+			return r.throwHeld(err)
 		}
 
+		result, exception := r.runGoFunction(goFunc, this, depth, level)
+		// The arguments are used until here.
+		defer runtime.KeepAlive(this)
+
+		// The runtime was closed or aborted in the meantime.
+		if failure := r.failure.Load(); failure != nil {
+			panic(*failure)
+		}
+
+		r.freeUnreachableHeld()
+		r.collectArguments()
+
+		if exception != nil {
+			exception.handle.disown()
+
+			return r.exec("JS_Throw", r.context.handle.raw, exception.Raw())
+		}
+
+		return r.returnHeld(this, result)
+	}
+}
+
+// runGoFunction runs the Go function while other goroutines can use the runtime.
+// It returns the result, or the value to throw.
+func (r *Runtime) runGoFunction(goFunc Function, this *This, depth, level int) (result, exception *Value) {
+	returned := false
+
+	r.gate.release()
+
+	defer func() {
+		r.gate.resume(depth, level)
+
+		// runtime.Goexit was called, so the script can not go on.
+		if !returned {
+			_ = r.fail("failed to run Go function", errGoexit)
+		}
+	}()
+
+	func() {
 		defer func() {
-			if r := recover(); r != nil {
-				rs = handlePanicRecovery(this, r)
+			if recovered := recover(); recovered != nil {
+				result, exception = nil, handlePanicRecovery(this, recovered)
+				returned = true
 			}
 		}()
 
-		result, err := goFunc(this)
-		if err != nil {
-			return this.context.ThrowError(err).Raw()
+		var err error
+		if result, err = goFunc(this); err != nil {
+			result, exception = nil, this.context.NewError(err)
 		}
 
-		return validateAndReturnResult(this, result)
+		returned = true
+	}()
+
+	return result, exception
+}
+
+// minCollectSize is the smallest size of the WASM memory that starts a garbage
+// collection.
+const minCollectSize = 16 << 20
+
+// collectArguments starts a garbage collection when the WASM memory has doubled. Go
+// does not know how much WASM memory the arguments use that it could free.
+func (r *Runtime) collectArguments() {
+	if size := r.mem.mem.Size(); size >= max(minCollectSize, 2*r.collectedSize) {
+		r.collectedSize = size
+
+		runtime.GC()
 	}
 }
 
-// handlePanicRecovery handles panics during Go function execution.
-func handlePanicRecovery(this *This, r any) uint64 {
-	recoveredErr := newProxyErr(0, r)
-	if this.isAsync && this.promise != nil {
-		errVal := this.context.NewError(recoveredErr)
-		rejectErr := this.promise.Reject(errVal)
+func (r *Runtime) throwHeld(err error) uint64 {
+	message := err.Error()
+	ptr := r.copyHeld(message)
 
-		return this.context.ThrowError(combineErrors(recoveredErr, rejectErr)).Raw()
-	}
+	defer r.freeMemoryHeld(ptr)
 
-	return this.context.ThrowError(recoveredErr).Raw()
+	return r.exec("QJS_ThrowInternalError", r.context.handle.raw, ptr)
 }
 
-// validateAndReturnResult validates the function result and handles JavaScript exceptions.
-func validateAndReturnResult(this *This, result *Value) uint64 {
-	if this.context.HasException() {
-		panic(this.context.Exception())
-	}
-
+// returnHeld passes the ownership of the result to the script.
+func (r *Runtime) returnHeld(this *This, result *Value) uint64 {
 	if result == nil {
-		return this.context.NewUndefined().Raw()
+		return rawUndefined
 	}
 
-	return result.Raw()
+	raw := result.Raw()
+
+	// The caller keeps its reference to these values.
+	if result.handle == r.context.global.handle || (result.handle == this.handle && !this.isAsync) {
+		return r.exec("QJS_CloneValue", r.context.handle.raw, raw)
+	}
+
+	result.handle.disown()
+
+	return raw
+}
+
+// handlePanicRecovery returns the value to throw after a panic in a Go function.
+func handlePanicRecovery(this *This, r any) *Value {
+	err := newProxyErr(0, r)
+
+	if this.isAsync && this.promise != nil {
+		errVal := this.context.NewError(err)
+		defer errVal.Free()
+
+		err = combineErrors(err, this.promise.Reject(errVal))
+	}
+
+	return this.context.NewError(err)
 }
 
 // minProxyFuncArgs is the number of arguments before those of the script:
@@ -207,72 +294,55 @@ func getProxyFuncParams(
 		return nil, nil, ErrInvalidProxyCall
 	}
 
-	functionHandle := args[0]  // The first argument is the function ID
-	jsContextHandle := args[1] // The second argument is the context ID
-	isAsync := args[2]         // The third argument is the async flag
+	functionID := args[0]         // The first argument is the function ID
+	contextID := args[1]          // The second argument is the context ID
+	isAsync := args[2] != 0       // The third argument is the async flag
+	values := args[promiseIndex:] // The promise and the arguments of the script
 
-	goFunc, goContext := retrieveGoResources(registry, functionHandle, jsContextHandle)
+	// QuickJS has passed the ownership of these values.
+	handles := make([]*Value, len(values))
+	for i, raw := range values {
+		handles[i] = registry.context.NewValue(newManagedHandle(registry.context.runtime, raw))
+	}
+
+	goFunc, goContext := retrieveGoResources(registry, functionID, contextID)
 	if goFunc == nil || goContext == nil {
 		return nil, nil, ErrInvalidProxyCall
 	}
 
-	promise := extractPromiseIfAsync(goContext, args, isAsync)
-	fnArgs := extractFunctionArguments(goContext, args)
-	this := createThisContext(goContext, thisRef, fnArgs, promise, isAsync)
-
-	return goFunc, this, nil
-}
-
-// extractPromiseIfAsync extracts the promise handle for async functions.
-func extractPromiseIfAsync(context *Context, args []uint64, isAsync uint64) *Value {
-	if isAsync == 0 {
-		return context.NewUndefined()
+	thisHandle := NewHandle(goContext.runtime, thisRef)
+	if isAsync {
+		thisHandle = newManagedHandle(goContext.runtime, thisRef)
 	}
 
-	promiseHandle := args[3]
-
-	return context.NewValue(NewHandle(context.runtime, promiseHandle))
+	return goFunc, &This{
+		context: goContext,
+		Value:   goContext.NewValue(thisHandle),
+		args:    handles[1:],
+		promise: handles[0],
+		isAsync: isAsync,
+	}, nil
 }
 
-// extractFunctionArguments extracts and clones function arguments from WASM memory.
-func extractFunctionArguments(context *Context, args []uint64) []*Value {
-	fnArgs := make([]*Value, len(args)-minProxyFuncArgs)
-	for i := range fnArgs {
-		argHandle := args[minProxyFuncArgs+i]
-		arg := context.NewValue(NewHandle(context.runtime, argHandle))
-		fnArgs[i] = arg.Clone()
-	}
-
-	return fnArgs
-}
-
-// createThisContext creates the This context for function execution.
-func createThisContext(context *Context, thisRef uint64, args []*Value, promise *Value, isAsync uint64) *This {
-	thisValue := context.NewValue(NewHandle(context.runtime, thisRef))
-	this := &This{
-		context: context,
-		Value:   thisValue,
-		args:    args,
-		promise: promise,
-		isAsync: isAsync != 0,
-	}
-
-	return this
-}
+// promiseIndex is the position of the promise. It is undefined for sync functions.
+const promiseIndex = minProxyFuncArgs - 1
 
 // retrieveGoResources retrieves and validates Go function and context from the registry.
 func retrieveGoResources(
 	registry *ProxyRegistry,
-	functionHandle uint64,
-	jsContextHandle uint64,
+	functionID uint64,
+	contextID uint64,
 ) (Function, *Context) {
-	// Retrieve and validate function
-	fn, _ := registry.Get(functionHandle)
-	goFunc, _ := fn.(Function)
-	jsContext, _ := registry.Get(jsContextHandle)
+	fn, _ := registry.Get(functionID)
+	jsContext, _ := registry.Get(contextID)
 	goContext, _ := jsContext.(*Context)
 
-	return goFunc, goContext
+	goFunc, ok := fn.(*goFunction)
+	if !ok {
+		return nil, goContext
+	}
+
+	return goFunc.call, goContext
 }
 
 // readArgsFromWasmMem reads the argument array from WASM memory with proper validation.

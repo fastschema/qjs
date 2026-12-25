@@ -38,6 +38,12 @@ var (
 	ErrChanCloseReceiveOnly    = errors.New("cannot close receive-only channel")
 )
 
+// errGoexit is the error when a Go function calls runtime.Goexit.
+var errGoexit = errors.New("the goroutine has exited")
+
+// errClosedRuntime is the error for calls after Close.
+var errClosedRuntime = fmt.Errorf("%w: %w", ErrRuntimeUnusable, ErrRuntimeClosed)
+
 func combineErrors(errs ...error) error {
 	if len(errs) == 0 {
 		return nil
@@ -63,6 +69,11 @@ func newOverflowErr(value any, targetType string) error {
 }
 
 func newGoToJsErr(kind string, err error, details ...string) error {
+	// Do not add thousands of levels to the message.
+	if errors.Is(err, errTooDeep) {
+		return errTooDeep
+	}
+
 	detail := ""
 	if len(details) > 0 {
 		detail = " " + details[0]
@@ -76,6 +87,11 @@ func newGoToJsErr(kind string, err error, details ...string) error {
 }
 
 func newJsToGoErr(kind *Value, err error, details ...string) error {
+	// Do not add thousands of levels to the message.
+	if errors.Is(err, errTooDeep) {
+		return errTooDeep
+	}
+
 	detail := ""
 	if len(details) > 0 {
 		detail = " " + details[0]
@@ -138,8 +154,4 @@ func newProxyErr(id uint64, r any) error {
 	}
 
 	return fmt.Errorf("functionProxy [%d]: %v\n%s", id, r, debug.Stack())
-}
-
-func newInvokeErr(input *Value, err error) error {
-	return fmt.Errorf("cannot call getTime on JS value '%s', err=%w", input.String(), err)
 }

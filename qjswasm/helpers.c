@@ -2,6 +2,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <float.h>
+#include <math.h>
 #include <unistd.h>
 
 #ifdef QJS_DEBUG_RUNTIME_ADDRESS
@@ -107,12 +108,13 @@ uint64_t *QJS_ExecDeadline(void)
     return &exec_deadline_ms;
 }
 
-/* Sleep until the next timer is due. When there is none, sleep only briefly:
- * Go may settle a promise at any time. */
+/* Wait until the next timer is due. Other goroutines can use the runtime in the
+ * meantime. The host returns early when one did, because it may have settled a
+ * promise. */
 static void wait_for_work(int delay_ms)
 {
     if (delay_ms < 0)
-        delay_ms = 1;
+        delay_ms = 1000;
 
     if (exec_timeout_ms > 0)
     {
@@ -123,7 +125,7 @@ static void wait_for_work(int delay_ms)
     }
 
     if (delay_ms > 0)
-        usleep((useconds_t)delay_ms * 1000);
+        jsWait((uint32_t)delay_ms);
 }
 
 /* Like js_std_loop, but stops when the execution time limit is reached.
@@ -187,14 +189,13 @@ JSValue QJS_Await(JSContext *ctx, JSValue obj)
 /*
  * Copies a C string into the same allocation as its packed address (high 32
  * bits) and length (low 32 bits), and releases the original. A single free()
- * on the returned pointer releases everything.
+ * on the returned pointer releases everything. The string can contain NUL.
  */
-static uint64_t *pack_cstring(JSContext *ctx, const char *str)
+static uint64_t *pack_cstring(JSContext *ctx, const char *str, size_t len)
 {
     if (!str)
         return NULL;
 
-    size_t len = strlen(str);
     uint64_t *result = malloc(sizeof(uint64_t) + len + 1);
     if (result)
     {
@@ -283,6 +284,7 @@ void js_set_global_objs(JSContext *ctx)
 
     QJSEvalOptions opts = {
         .buf = str,
+        .buf_len = strlen(str),
         .filename = "<init_global>",
         .eval_flags = JS_EVAL_TYPE_MODULE};
 
@@ -335,7 +337,7 @@ char *append_suffix(const char *base, const char *suffix)
 bool input_is_file(QJSEvalOptions opts)
 {
     bool has_bytecode = opts.bytecode_buf != NULL;
-    bool has_script = opts.buf != NULL && strlen(opts.buf) > 0;
+    bool has_script = opts.buf != NULL;
     return !has_bytecode && !has_script;
 }
 
@@ -423,7 +425,10 @@ bool QJS_IsConstructor(JSContext *ctx, JSValue v)
 
 bool QJS_IsInstanceOf(JSContext *ctx, JSValue v, JSValue obj)
 {
-    return JS_IsInstanceOf(ctx, v, obj) == 0 ? false : true;
+    int result = JS_IsInstanceOf(ctx, v, obj);
+    if (result < 0) // Symbol.hasInstance can throw
+        qjs_drop_exception(ctx);
+    return result > 0;
 }
 
 bool QJS_IsObject(JSValue v)
@@ -464,7 +469,122 @@ bool QJS_IsArray(JSValue v)
  */
 uint64_t *QJS_ToCString(JSContext *ctx, JSValueConst val)
 {
-    return pack_cstring(ctx, JS_ToCString(ctx, val));
+    size_t len = 0;
+    const char *str = JS_ToCStringLen(ctx, &len, val);
+    return pack_cstring(ctx, str, len);
+}
+
+/**
+ * Like QJS_ToCString, but does not throw. A symbol is described as in
+ * JavaScript, and an object that can not be converted is "[object Object]".
+ */
+uint64_t *QJS_ToDisplayString(JSContext *ctx, JSValueConst val)
+{
+    size_t len = 0;
+    const char *str;
+
+    if (JS_IsSymbol(val))
+    {
+        JSValue desc = JS_GetPropertyStr(ctx, val, "description");
+        str = JS_IsString(desc) ? JS_ToCStringLen(ctx, &len, desc) : NULL;
+        JS_FreeValue(ctx, desc);
+        qjs_drop_exception(ctx);
+
+        size_t size = len + sizeof("Symbol()");
+        char *text = malloc(size);
+        if (!text)
+        {
+            if (str)
+                JS_FreeCString(ctx, str);
+            return NULL;
+        }
+        memcpy(text, "Symbol(", 7);
+        if (str)
+        {
+            memcpy(text + 7, str, len);
+            JS_FreeCString(ctx, str);
+        }
+        memcpy(text + 7 + len, ")", 2);
+
+        JSValue result = JS_NewStringLen(ctx, text, size - 1);
+        free(text);
+        str = JS_ToCStringLen(ctx, &len, result);
+        JS_FreeValue(ctx, result);
+        return pack_cstring(ctx, str, len);
+    }
+
+    str = JS_ToCStringLen(ctx, &len, val);
+    if (!str)
+    {
+        qjs_drop_exception(ctx);
+        JSValue result = JS_NewString(ctx, "[object Object]");
+        str = JS_ToCStringLen(ctx, &len, result);
+        JS_FreeValue(ctx, result);
+    }
+    return pack_cstring(ctx, str, len);
+}
+
+/* Drops the pending exception, if there is one. */
+void qjs_drop_exception(JSContext *ctx)
+{
+    if (JS_HasException(ctx))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+}
+
+/* Returns the type of a value without running any script. Keep the numbers in
+ * sync with the Kind constants in value.go. */
+int QJS_GetKind(JSContext *ctx, JSValue v)
+{
+    switch (JS_VALUE_GET_NORM_TAG(v))
+    {
+    case JS_TAG_UNDEFINED:
+        return 1;
+    case JS_TAG_NULL:
+        return 2;
+    case JS_TAG_BOOL:
+        return 3;
+    case JS_TAG_INT:
+    case JS_TAG_FLOAT64:
+        return 4;
+    case JS_TAG_BIG_INT:
+    case JS_TAG_SHORT_BIG_INT:
+        return 5;
+    case JS_TAG_STRING:
+    case JS_TAG_STRING_ROPE:
+        return 6;
+    case JS_TAG_SYMBOL:
+        return 7;
+    case JS_TAG_OBJECT:
+        break;
+    default:
+        return 0;
+    }
+
+    if (JS_IsError(v))
+        return 9;
+    if (JS_IsFunction(ctx, v))
+        return 10;
+    if (JS_IsArray(v))
+        return 11;
+    if (JS_IsDate(v))
+        return 12;
+    if (JS_IsRegExp(v))
+        return 13;
+    if (JS_IsMap(v))
+        return 14;
+    if (JS_IsSet(v))
+        return 15;
+    if (JS_IsArrayBuffer(v))
+        return 16;
+    if (JS_GetTypedArrayType(v) >= 0)
+        return 17;
+    if (JS_IsDataView(v))
+        return 18;
+    if (JS_IsPromise(v))
+        return 19;
+    if (qjs_is_proxy_value(ctx, v))
+        return 20;
+    return 8; /* any other object */
 }
 
 int64_t QJS_ToInt64(JSContext *ctx, JSValue val)
@@ -518,7 +638,7 @@ double QJS_ToEpochTime(JSContext *ctx, JSValue val)
     // First check if val is a Date object
     if (!JS_IsDate(val))
     {
-        return 0.0; // Return 0 for non-Date objects
+        return NAN;
     }
 
     // Get the "getTime" method from the Date object
@@ -528,8 +648,8 @@ double QJS_ToEpochTime(JSContext *ctx, JSValue val)
 
     if (JS_IsException(getTime_func))
     {
-        JS_FreeValue(ctx, getTime_func);
-        return 0.0;
+        qjs_drop_exception(ctx);
+        return NAN;
     }
 
     // Call getTime() method
@@ -538,12 +658,12 @@ double QJS_ToEpochTime(JSContext *ctx, JSValue val)
 
     if (JS_IsException(result))
     {
-        JS_FreeValue(ctx, result);
-        return 0.0;
+        qjs_drop_exception(ctx);
+        return NAN;
     }
 
-    // Convert the result to double (milliseconds since epoch)
-    double epoch_ms = QJS_ToFloat64(ctx, result);
+    // A script can replace getTime, so the result can be any value.
+    double epoch_ms = JS_IsNumber(result) ? QJS_ToFloat64(ctx, result) : NAN;
     JS_FreeValue(ctx, result);
 
     return epoch_ms;
@@ -552,6 +672,12 @@ double QJS_ToEpochTime(JSContext *ctx, JSValue val)
 JSValue QJS_NewString(JSContext *ctx, const char *str)
 {
     return JS_NewString(ctx, str);
+}
+
+/* The string can contain NUL. */
+JSValue QJS_NewStringLen(JSContext *ctx, const char *str, size_t len)
+{
+    return JS_NewStringLen(ctx, str, len);
 }
 
 JSValue QJS_NewInt64(JSContext *ctx, int64_t val)
@@ -592,11 +718,13 @@ JSValue QJS_NewFloat64(JSContext *ctx, uint64_t bits)
  */
 uint64_t *QJS_AtomToCString(JSContext *ctx, JSAtom atom)
 {
-    return pack_cstring(ctx, JS_AtomToCString(ctx, atom));
+    size_t len = 0;
+    const char *str = JS_AtomToCStringLen(ctx, &len, atom);
+    return pack_cstring(ctx, str, len);
 }
 
 // returns a packed uint64_t value containing both the string's memory address (high 32 bits) and length (low 32 bits).
-uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v)
+static uint64_t *get_own_properties(JSContext *ctx, JSValue v, int flags)
 {
     JSPropertyEnum *ptr;
     uint32_t size;
@@ -606,11 +734,23 @@ uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v)
         &ptr,
         &size,
         v,
-        JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_PRIVATE_MASK);
+        flags);
 
     if (result < 0)
     {
         return NULL;
+    }
+
+    // The property that refers to a Go value is an internal detail.
+    for (uint32_t i = 0; i < size; i++)
+    {
+        if (qjs_is_go_value_atom(ptr[i].atom))
+        {
+            JS_FreeAtom(ctx, ptr[i].atom);
+            memmove(ptr + i, ptr + i + 1, (size - i - 1) * sizeof(JSPropertyEnum));
+            size--;
+            break;
+        }
     }
 
     // Copy the entries next to the packed value, so that a single free() releases
@@ -632,9 +772,19 @@ uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v)
     return packed_result;
 }
 
-JSValue QJS_ParseJSON(JSContext *ctx, const char *buf)
+uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v)
 {
-    size_t len = strlen(buf);
+    return get_own_properties(ctx, v, JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_PRIVATE_MASK);
+}
+
+/* Like QJS_GetOwnPropertyNames, but only the properties that Object.keys returns. */
+uint64_t *QJS_GetOwnEnumerableNames(JSContext *ctx, JSValue v)
+{
+    return get_own_properties(ctx, v, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY);
+}
+
+JSValue QJS_ParseJSON(JSContext *ctx, const char *buf, size_t len)
+{
     JSValue obj = JS_ParseJSON(ctx, buf, len, "<parse_json>");
     return obj;
 }
@@ -671,7 +821,9 @@ uint64_t *QJS_JSONStringify(JSContext *ctx, JSValue v)
     if (JS_IsException(json))
         return NULL;
 
-    uint64_t *result = pack_cstring(ctx, JS_ToCString(ctx, json));
+    size_t len = 0;
+    const char *str = JS_ToCStringLen(ctx, &len, json);
+    uint64_t *result = pack_cstring(ctx, str, len);
     JS_FreeValue(ctx, json);
     return result;
 }
@@ -686,6 +838,32 @@ JSValue QJS_GetPropertyUint32(JSContext *ctx, JSValue this_obj, uint32_t idx)
 {
     uint32_t idx32 = (uint32_t)idx;
     return JS_GetPropertyUint32(ctx, this_obj, idx32);
+}
+
+/* Like JS_GetPropertyStr and JS_SetPropertyStr, but the name can contain NUL. */
+JSValue QJS_GetPropertyStrLen(JSContext *ctx, JSValue this_obj, const char *name, size_t len)
+{
+    JSAtom atom = JS_NewAtomLen(ctx, name, len);
+    if (atom == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+
+    JSValue result = JS_GetProperty(ctx, this_obj, atom);
+    JS_FreeAtom(ctx, atom);
+    return result;
+}
+
+int QJS_SetPropertyStrLen(JSContext *ctx, JSValue this_obj, const char *name, size_t len, JSValue val)
+{
+    JSAtom atom = JS_NewAtomLen(ctx, name, len);
+    if (atom == JS_ATOM_NULL)
+    {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+
+    int result = JS_SetProperty(ctx, this_obj, atom, val);
+    JS_FreeAtom(ctx, atom);
+    return result;
 }
 
 int QJS_NewAtomUInt32(JSContext *ctx, uint64_t n)

@@ -42,7 +42,16 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 		return nil, err
 	}
 
-	return c.Function(func(this *This) (*Value, error) {
+	call := func(this *This) (*Value, error) {
+		// Free the arguments that have been converted. The function can keep the others.
+		defer func() {
+			for i, arg := range this.Args() {
+				if !receivesValue(fnType, i) {
+					arg.Free()
+				}
+			}
+		}()
+
 		goArgs, err := JsFuncArgsToGo(this.Args(), fnType)
 		if err != nil {
 			return nil, err
@@ -56,7 +65,27 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 		}
 
 		return GoFuncResultToJs(c, results)
-	}), nil
+	}
+
+	return c.newFunction(&goFunction{call: call, value: v}, 0), nil
+}
+
+// receivesValue returns true if the function gets the argument as a Value.
+func receivesValue(fnType reflect.Type, index int) bool {
+	last := fnType.NumIn() - 1
+
+	var argType reflect.Type
+
+	switch {
+	case fnType.IsVariadic() && index >= last:
+		argType = fnType.In(last).Elem()
+	case index <= last:
+		argType = fnType.In(index)
+	default:
+		return false
+	}
+
+	return argType == reflect.TypeFor[*Value]() || argType == reflect.TypeFor[Value]()
 }
 
 // JsFuncArgsToGo converts JS arguments to Go arguments in both variadic and non-variadic functions,
@@ -111,6 +140,11 @@ func handlePointerArgument(jsArg *Value, argType reflect.Type) (reflect.Value, e
 		return reflect.Zero(argType), nil
 	}
 
+	// The original pointer, if there is one, refers to the same Go value.
+	if original, _, ok := jsArg.originalGoValue(); ok && reflect.TypeOf(original) == argType {
+		return reflect.ValueOf(original), nil
+	}
+
 	underlyingType := argType.Elem()
 	zeroVal := reflect.New(underlyingType).Elem()
 
@@ -119,10 +153,12 @@ func handlePointerArgument(jsArg *Value, argType reflect.Type) (reflect.Value, e
 		return reflect.Value{}, newJsToGoErr(jsArg, err, "function param pointer to "+jsArg.Type())
 	}
 
-	ptrVal := reflect.New(underlyingType)
-	ptrVal.Elem().Set(reflect.ValueOf(goVal))
+	value, err := reflectAs(goVal, underlyingType)
+	if err != nil {
+		return reflect.Value{}, newJsToGoErr(jsArg, err, "function param pointer to "+jsArg.Type())
+	}
 
-	return ptrVal, nil
+	return pointerTo(value.Convert(underlyingType)), nil
 }
 
 // CreateNonNilSample creates appropriate non-nil samples for types that have nil zero values.
@@ -189,7 +225,12 @@ func JsArgToGo(jsArg *Value, argType reflect.Type) (reflect.Value, error) {
 		return reflect.Value{}, newJsToGoErr(jsArg, err, "function param "+jsArg.Type())
 	}
 
-	return reflect.ValueOf(goVal), nil
+	value, err := reflectAs(goVal, argType)
+	if err != nil {
+		return reflect.Value{}, newJsToGoErr(jsArg, err, "function param "+jsArg.Type())
+	}
+
+	return value, nil
 }
 
 // CreateVariadicSlice creates a reflect.Value slice for variadic arguments.
