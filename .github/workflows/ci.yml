@@ -9,45 +9,66 @@ on:
     paths-ignore:
       - 'examples/**'
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version: '1.24'
+          go-version: '1.26'
       - name: Run linters
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
+          version: v2.12.2
           args: --verbose
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        go: ['1.22.x', '1.23.x', '1.24.x', '1.25.x']
-        platform: [ubuntu-latest, windows-latest, macos-latest, macos-14]
+        go: ['1.22.x', '1.26.x', '1.27.x']
+        platform: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
-      - uses: actions/cache@v4
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-      - name: Install gotestsum
-        run: go install gotest.tools/gotestsum@v1.12.3
       - name: Test
-        run: gotestsum -f testname -- ./... -race -count=1 -coverprofile=coverage.txt -covermode=atomic
+        run: go test ./... -race -count=1 -timeout 20m -coverprofile=coverage.txt -covermode=atomic
       - name: Upload coverage reports to Codecov
-        if: ${{ matrix.platform == 'ubuntu-latest' && matrix.go == '1.24.x' }}
-        uses: codecov/codecov-action@v5.5.1
+        if: ${{ matrix.platform == 'ubuntu-latest' && matrix.go == '1.26.x' }}
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage.txt
+          files: ./coverage.txt
           flags: unittests
           slug: fastschema/qjs
+
+  # qjs.wasm is committed, so check that it was built from the sources.
+  wasm:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install WASI SDK and Binaryen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen=105-1
+          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-21/wasi-sdk-21.0-linux.tar.gz
+          echo "$WASI_SDK_SHA256  wasi-sdk.tar.gz" | sha256sum -c
+          sudo mkdir -p /opt/wasi-sdk
+          sudo tar -xzf wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components=1
+          rm wasi-sdk.tar.gz
+        env:
+          WASI_SDK_SHA256: f2fe0723b337c484556b19d64c0f6c6044827014bfcd403d00951c65a86cfa26
+      - name: Build
+        run: make build
+      - name: Compare with the committed file
+        run: git diff --exit-code --stat -- qjs.wasm
