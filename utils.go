@@ -16,12 +16,12 @@ func Min(a, b int) int {
 }
 
 func IsImplementError(rtype reflect.Type) bool {
-	return rtype.Implements(reflect.TypeOf((*error)(nil)).Elem())
+	return rtype.Implements(reflect.TypeFor[error]())
 }
 
 // IsImplementsJSONUnmarshaler checks if a type implements json.Unmarshaler.
 func IsImplementsJSONUnmarshaler(t reflect.Type) bool {
-	unmarshalerType := reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
+	unmarshalerType := reflect.TypeFor[json.Unmarshaler]()
 
 	return t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType)
 }
@@ -29,6 +29,7 @@ func IsImplementsJSONUnmarshaler(t reflect.Type) bool {
 // GetGoTypeName creates a descriptive string for complex types.
 func GetGoTypeName(input any) string {
 	var t reflect.Type
+
 	switch v := input.(type) {
 	case reflect.Type:
 		t = v
@@ -37,7 +38,7 @@ func GetGoTypeName(input any) string {
 	}
 
 	switch t.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		return "*" + GetGoTypeName(t.Elem())
 	case reflect.Slice:
 		return "[]" + GetGoTypeName(t.Elem())
@@ -77,7 +78,7 @@ func CreateGoFuncSignature(fnType reflect.Type) string {
 			parts = append(parts, "(")
 		}
 
-		returns := []string{}
+		returns := make([]string, 0, fnType.NumOut())
 		for i := range fnType.NumOut() {
 			returns = append(returns, GetGoTypeName(fnType.Out(i)))
 		}
@@ -99,7 +100,7 @@ func IsConvertibleToJs(rType reflect.Type, visited map[reflect.Type]bool, detail
 	}
 
 	visited[rType] = true
-	if rType.Kind() == reflect.Ptr {
+	if rType.Kind() == reflect.Pointer {
 		return IsConvertibleToJs(rType.Elem(), visited, detail)
 	}
 
@@ -162,7 +163,7 @@ func IsConvertibleToJs(rType reflect.Type, visited map[reflect.Type]bool, detail
 
 // IsNumericType checks if a reflect.Type represents a numeric type.
 func IsNumericType(t reflect.Type) bool {
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 
