@@ -41,6 +41,8 @@ const snapshotPage = 4096
 
 const wasmPageSize = 64 << 10
 
+var zeroPage [snapshotPage]byte
+
 // snapshotSpareMemory is the memory that a runtime of a snapshot can use before its
 // WASM memory must grow. The memory can not be used again after that, because it can
 // not shrink.
@@ -141,11 +143,9 @@ func (s *Snapshot) NewPool(size int, setupFuncs ...func(*Runtime) error) *Pool {
 }
 
 func (s *Snapshot) copyMemory(memory []byte) {
-	var zeros [snapshotPage]byte
-
 	for offset := int(s.offset); offset < len(memory); {
 		end := offset
-		for end < len(memory) && !bytes.Equal(memory[end:end+snapshotPage], zeros[:]) {
+		for end < len(memory) && !bytes.Equal(memory[end:end+snapshotPage], zeroPage[:]) {
 			end += snapshotPage
 		}
 
@@ -208,6 +208,7 @@ func (s *Snapshot) takeInstance(r *Runtime) (inst *instance) {
 	r.failure.CompareAndSwap(nil, &errClosedRuntime)
 
 	inst = r.instance
+	inst.functions = r.functions
 	// Go code can still have a reference to the memory.
 	r.mem.mem = closedMemory{}
 	r.release()
@@ -257,19 +258,37 @@ func (s *Snapshot) start(r *Runtime, used uint32) (_ *Runtime, err error) {
 	return r, nil
 }
 
+// restore writes the state to the memory. Most pages have not changed when a runtime is
+// recycled. These are only read, because the speed of writing to memory limits how many
+// goroutines can recycle runtimes at the same time.
 func (s *Snapshot) restore(memory []byte, used uint32) {
 	offset := s.offset
 
 	for _, part := range s.parts {
-		if offset < used {
-			clear(memory[offset:min(part.offset, used)])
-		}
+		clearPages(memory, offset, min(part.offset, used))
 
-		offset = part.offset + uint32(copy(memory[part.offset:], part.data))
+		offset = part.offset
+
+		for data := part.data; len(data) > 0; data = data[snapshotPage:] {
+			page := memory[offset : offset+snapshotPage]
+			if !bytes.Equal(page, data[:snapshotPage]) {
+				copy(page, data)
+			}
+
+			offset += snapshotPage
+		}
 	}
 
-	if offset < used {
-		clear(memory[offset:used])
+	clearPages(memory, offset, used)
+}
+
+// clearPages fills the memory from start to end with zeros.
+func clearPages(memory []byte, start, end uint32) {
+	for ; start < end; start += snapshotPage {
+		page := memory[start : start+snapshotPage]
+		if !bytes.Equal(page, zeroPage[:]) {
+			clear(page)
+		}
 	}
 }
 

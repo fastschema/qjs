@@ -1,9 +1,11 @@
 package qjs_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sync"
@@ -346,6 +348,43 @@ func TestCloseWritesFiles(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		require.NoError(t, err)
 		assert.Equal(t, "text", string(data), name)
+	}
+}
+
+func TestSnapshotMemory(t *testing.T) {
+	const (
+		page   = 4096
+		pages  = 64
+		offset = 3 * page
+	)
+
+	random := rand.New(rand.NewSource(1))
+	// fill changes some pages, and in some of them only one byte.
+	fill := func(memory []byte) {
+		for start := 0; start < len(memory); start += page {
+			switch random.Intn(4) {
+			case 0:
+				random.Read(memory[start : start+page])
+			case 1:
+				memory[start+random.Intn(page)]++
+			case 2:
+				clear(memory[start : start+page])
+			}
+		}
+	}
+
+	for range 300 {
+		state := make([]byte, pages*page)
+		fill(state)
+
+		// The memory of a recycled runtime starts with the same content, the memory of a
+		// new one can be smaller.
+		memory := bytes.Clone(state[:(offset/page+random.Intn(pages-offset/page+1))*page])
+		fill(memory)
+
+		restored := qjs.RestoreMemory(state, memory, offset)
+		require.True(t, bytes.Equal(state[offset:], restored[offset:]))
+		require.True(t, bytes.Equal(memory[:offset], restored[:offset]))
 	}
 }
 
