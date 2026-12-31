@@ -149,50 +149,41 @@ type goFunction struct {
 	value any
 }
 
-// createFuncProxyWithRegistry creates a WASM function proxy that bridges JavaScript function calls to Go functions.
-// It handles parameter extraction, error recovery, and result conversion between JS and Go.
-func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
-	return func(
-		_ context.Context,
-		module api.Module,
-		_ uint32,
-		thisVal uint64,
-		argc uint32,
-		argv uint32,
-	) uint64 {
-		r := registry.context.runtime
-		// Nested calls must not use the functions of the calls that wait for this one.
-		depth := r.gate.depth
-		level := depth + 1
-		r.gate.level = level
+// callGoFunction runs the Go function that a script calls. It handles parameter extraction,
+// error recovery, and result conversion between JS and Go. See JsFunctionProxy for the
+// parameters.
+func (r *Runtime) callGoFunction(thisVal uint64, argc uint32, argv uint32) uint64 {
+	// Nested calls must not use the functions of the calls that wait for this one.
+	depth := r.gate.depth
+	level := depth + 1
+	r.gate.level = level
 
-		defer func() { r.gate.level = depth }()
+	defer func() { r.gate.level = depth }()
 
-		goFunc, this, err := getProxyFuncParams(registry, module.Memory(), thisVal, argc, argv)
-		if err != nil {
-			return r.throwHeld(err)
-		}
-
-		result, exception := r.runGoFunction(goFunc, this, depth, level)
-		// The arguments are used until here.
-		defer runtime.KeepAlive(this)
-
-		// The runtime was closed or aborted in the meantime.
-		if failure := r.failure.Load(); failure != nil {
-			panic(*failure)
-		}
-
-		r.freeUnreachableHeld()
-		r.collectArguments()
-
-		if exception != nil {
-			exception.handle.disown()
-
-			return r.exec("JS_Throw", r.context.handle.raw, exception.Raw())
-		}
-
-		return r.returnHeld(this, result)
+	goFunc, this, err := getProxyFuncParams(r.registry, r.mem.mem, thisVal, argc, argv)
+	if err != nil {
+		return r.throwHeld(err)
 	}
+
+	result, exception := r.runGoFunction(goFunc, this, depth, level)
+	// The arguments are used until here.
+	defer runtime.KeepAlive(this)
+
+	// The runtime was closed or aborted in the meantime.
+	if failure := r.failure.Load(); failure != nil {
+		panic(*failure)
+	}
+
+	r.freeUnreachableHeld()
+	r.collectArguments()
+
+	if exception != nil {
+		exception.handle.disown()
+
+		return r.exec("JS_Throw", r.context.handle.raw, exception.Raw())
+	}
+
+	return r.returnHeld(this, result)
 }
 
 // runGoFunction runs the Go function while other goroutines can use the runtime.

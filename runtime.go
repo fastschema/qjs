@@ -28,8 +28,6 @@ type Runtime struct {
 	host *host
 	// snapshot is set when the runtime was created from it.
 	snapshot *Snapshot
-	// proxy calls the Go functions of the runtime.
-	proxy JsFunctionProxy
 
 	// deadlinePtr is the address of the execution deadline in WASM memory.
 	// It is 0 when there is no execution time limit.
@@ -57,7 +55,6 @@ func newRuntime(option Option, registryID uint64) *Runtime {
 		context:  &Context{Context: option.Context},
 		registry: registry,
 		gate:     newGate(),
-		proxy:    createFuncProxyWithRegistry(registry),
 	}
 	r.context.runtime = r
 	registry.context = r.context

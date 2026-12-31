@@ -181,24 +181,24 @@ func newHost(option Option, cache wazero.CompilationCache) (_ *host, err error) 
 		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
 	}
 
-	proxyFunction := option.ProxyFunction
-	if proxyFunction == nil {
-		proxyFunction = h.callProxy
+	builder := h.wrt.NewHostModuleBuilder("env")
+	if option.ProxyFunction != nil {
+		builder.NewFunctionBuilder().WithFunc(option.ProxyFunction).Export("jsFunctionProxy")
+	} else {
+		h.export(builder, "jsFunctionProxy", func(r *Runtime, stack []uint64) {
+			// The context of QuickJS is not needed.
+			stack[0] = r.callGoFunction(stack[1], uint32(stack[2]), uint32(stack[3]))
+		}, []api.ValueType{api.ValueTypeI32, api.ValueTypeI64, api.ValueTypeI32, api.ValueTypeI32}, api.ValueTypeI64)
 	}
 
-	if _, err = h.wrt.NewHostModuleBuilder("env").
-		NewFunctionBuilder().
-		WithFunc(proxyFunction).
-		Export("jsFunctionProxy").
-		NewFunctionBuilder().
-		WithFunc(func(_ context.Context, module api.Module, ms uint32) { h.runtimeOf(module).hostWait(ms) }).
-		Export("jsWait").
-		NewFunctionBuilder().
-		WithFunc(func(_ context.Context, module api.Module, id uint64) {
-			h.runtimeOf(module).registry.Unregister(id)
-		}).
-		Export("jsReleaseGoValue").
-		Instantiate(ctx); err != nil {
+	h.export(builder, "jsWait", func(r *Runtime, stack []uint64) {
+		r.hostWait(uint32(stack[0]))
+	}, []api.ValueType{api.ValueTypeI32})
+	h.export(builder, "jsReleaseGoValue", func(r *Runtime, stack []uint64) {
+		r.registry.Unregister(stack[0])
+	}, []api.ValueType{api.ValueTypeI64})
+
+	if _, err = builder.Instantiate(ctx); err != nil {
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
 	}
 
@@ -213,15 +213,23 @@ func (h *host) runtimeOf(module api.Module) *Runtime {
 	return inst.runtime.Load()
 }
 
-func (h *host) callProxy(
-	ctx context.Context,
-	module api.Module,
-	jsCtx uint32,
-	thisVal uint64,
-	argc uint32,
-	argv uint32,
-) uint64 {
-	return h.runtimeOf(module).proxy(ctx, module, jsCtx, thisVal, argc, argv)
+// export adds a function that the module can call. The stack holds the parameters, and
+// then the result. Unlike WithFunc of wazero, this does not need reflection, which would
+// take most of the time of a call.
+func (h *host) export(
+	builder wazero.HostModuleBuilder,
+	name string,
+	fn func(r *Runtime, stack []uint64),
+	params []api.ValueType,
+	results ...api.ValueType,
+) {
+	builder.NewFunctionBuilder().WithGoModuleFunction(
+		api.GoModuleFunc(func(_ context.Context, module api.Module, stack []uint64) {
+			fn(h.runtimeOf(module), stack)
+		}),
+		params,
+		results,
+	).Export(name)
 }
 
 // linearMemory is the memory of an instance. It is allocated with the size that the
