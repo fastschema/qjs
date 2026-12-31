@@ -35,6 +35,10 @@ int JS_DeletePropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx, int fl
  * recursion reaches when this is more than about 2 MiB. */
 #define QJS_WASM_MAX_JS_STACK (1024 * 1024)
 
+/* Return all exports of a module, not only the default one. This is not a flag of
+ * QuickJS. Keep it in sync with JsEvalFlagExports in options.go. */
+#define QJS_EVAL_FLAG_EXPORTS (1 << 16)
+
 typedef struct QJSEvalOptions
 {
   const void *buf;
@@ -43,6 +47,7 @@ typedef struct QJSEvalOptions
   size_t bytecode_len;
   const char *filename;
   int eval_flags;
+  bool exports;
 } QJSEvalOptions;
 
 typedef struct QJSRuntime
@@ -123,6 +128,8 @@ QJSRuntime *New_QJS(
     size_t gc_threshold);
 void QJS_UpdateStackTop(QJSRuntime *qjs);
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque);
+void QJS_SetModuleLoader(JSContext *ctx, JSValue loader);
+void qjs_free_module_loader(JSContext *ctx);
 JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts);
 JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts);
 unsigned char *QJS_Compile(JSContext *c, QJSEvalOptions opts, size_t *outSize);

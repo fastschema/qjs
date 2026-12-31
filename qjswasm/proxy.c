@@ -46,6 +46,7 @@ void qjs_free_go_values(JSContext *ctx)
   JS_FreeValue(ctx, proxy_value_proto);
   proxy_value_proto = JS_UNDEFINED;
   qjs_free_function_factories(ctx);
+  qjs_free_module_loader(ctx);
 }
 
 bool qjs_is_go_value_atom(JSAtom atom)

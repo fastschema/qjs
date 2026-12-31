@@ -36,10 +36,28 @@ var (
 	ErrChanSend                = errors.New("channel send would block: buffer full or no receiver ready")
 	ErrChanReceive             = errors.New("channel receive would block: buffer empty or no sender ready")
 	ErrChanCloseReceiveOnly    = errors.New("cannot close receive-only channel")
+	ErrNoFileAccess            = errors.New("no access to files, set Option.CWD, Option.FS or Option.ModuleLoader")
 )
 
 // errGoexit is the error when a Go function calls runtime.Goexit.
 var errGoexit = errors.New("the goroutine has exited")
+
+var errNilModuleConfig = errors.New("Option.ModuleConfig returned nil")
+
+// jsError is a JavaScript error that was created from a Go error.
+type jsError struct {
+	message string
+	cause   error
+}
+
+func (e *jsError) Error() string {
+	return e.message
+}
+
+// Unwrap lets errors.Is and errors.As find the Go error.
+func (e *jsError) Unwrap() error {
+	return e.cause
+}
 
 // errClosedRuntime is the error for calls after Close.
 var errClosedRuntime = fmt.Errorf("%w: %w", ErrRuntimeUnusable, ErrRuntimeClosed)

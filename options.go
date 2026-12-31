@@ -33,16 +33,35 @@ const (
 	JsEvalFlagBackTraceBarrier = (1 << 6)
 	// JsEvalFlagAsync enables top-level await (global scope only).
 	JsEvalFlagAsync = (1 << 7)
+	// JsEvalFlagExports returns all exports of a module. It is not a flag of QuickJS.
+	JsEvalFlagExports = (1 << 16)
 )
 
 type Option struct {
-	// CWD is the host directory that scripts see as "/". The default is the current
-	// working directory. Scripts can read, change and delete the files in it.
+	// CWD is the host directory that scripts see as "/", for example "." for the
+	// current working directory. Scripts can read, change and delete the files in it.
+	// Without CWD and FS, scripts have no access to files, and Eval, Load and Compile
+	// can not read them either.
 	CWD string
 	// FS is used instead of CWD when it is set. Scripts can only read from it.
 	FS fs.FS
-	// DisableFilesystem gives scripts no access to files. CWD and FS are ignored.
+	// DisableFilesystem ignores CWD and FS.
+	//
+	// Deprecated: Scripts have no access to files unless CWD or FS is set.
 	DisableFilesystem bool
+	// ModuleLoader returns the source code of a module, so that modules do not have to
+	// be files. It is called for each module that is imported for the first time, and
+	// for Eval, Load and Compile of a module without Code or Bytecode.
+	//
+	// A relative name is resolved with the name of the importing module: "./b.js" in
+	// "lib/a.js" is "lib/b.js". A name that ends with ".json" must return JSON. When
+	// the error is fs.ErrNotExist, the module is loaded from CWD or FS.
+	ModuleLoader func(name string) (string, error)
+	// ModuleConfig changes the configuration of the WASM module, for example to set the
+	// clock, the source of random numbers or environment variables. It receives the
+	// configuration that qjs has prepared and returns the one to use. Other goroutines
+	// can not use the runtime while a script sleeps if it replaces the nanosleep function.
+	ModuleConfig      func(config wazero.ModuleConfig) wazero.ModuleConfig
 	StartFunctionName string
 	Context           context.Context
 	// Enabling this option significantly increases evaluation time
@@ -139,6 +158,14 @@ func FlagAsync() EvalOptionFunc {
 	}
 }
 
+// FlagExports evaluates the code as an ES6 module and returns an object with all of
+// its exports, instead of only the default export.
+func FlagExports() EvalOptionFunc {
+	return func(o *EvalOption) {
+		o.flags |= JsEvalTypeModule | JsEvalFlagExports
+	}
+}
+
 // FlagStrict forces strict mode execution.
 func FlagStrict() EvalOptionFunc {
 	return func(o *EvalOption) {
@@ -231,7 +258,7 @@ func (o *EvalOption) Free() {
 }
 
 // moduleConfig returns the wazero configuration for the QuickJS module.
-func (o Option) moduleConfig(sleep sys.Nanosleep) wazero.ModuleConfig {
+func (o Option) moduleConfig(sleep sys.Nanosleep) (wazero.ModuleConfig, error) {
 	config := wazero.NewModuleConfig().
 		WithStartFunctions(o.StartFunctionName).
 		WithSysWalltime().
@@ -241,13 +268,24 @@ func (o Option) moduleConfig(sleep sys.Nanosleep) wazero.ModuleConfig {
 		WithStderr(o.Stderr)
 
 	switch {
-	case o.DisableFilesystem:
-		return config
 	case o.FS != nil:
-		return config.WithFSConfig(wazero.NewFSConfig().WithFSMount(o.FS, "/"))
-	default:
-		return config.WithFSConfig(wazero.NewFSConfig().WithDirMount(o.CWD, "/"))
+		config = config.WithFSConfig(wazero.NewFSConfig().WithFSMount(o.FS, "/"))
+	case o.CWD != "":
+		config = config.WithFSConfig(wazero.NewFSConfig().WithDirMount(o.CWD, "/"))
 	}
+
+	if o.ModuleConfig != nil {
+		if config = o.ModuleConfig(config); config == nil {
+			return nil, errNilModuleConfig
+		}
+	}
+
+	return config, nil
+}
+
+// canLoadFiles returns false if it is certain that there are no files.
+func (o Option) canLoadFiles() bool {
+	return o.CWD != "" || o.FS != nil || o.ModuleConfig != nil
 }
 
 func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option, err error) {
@@ -257,8 +295,13 @@ func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option
 		option = options[0]
 	}
 
-	if option.CWD == "" && option.FS == nil && !option.DisableFilesystem {
-		if option.CWD, err = os.Getwd(); err != nil {
+	if option.DisableFilesystem {
+		option.CWD, option.FS = "", nil
+	}
+
+	if option.CWD != "" {
+		// The directory must stay the same when the process changes its own one.
+		if option.CWD, err = filepath.Abs(option.CWD); err != nil {
 			return Option{}, fmt.Errorf("cannot get current working directory: %w", err)
 		}
 	}

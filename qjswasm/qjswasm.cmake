@@ -119,6 +119,7 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_ThrowInternalError"
 
     "LINKER:--export=QJS_ModuleLoader"
+    "LINKER:--export=QJS_SetModuleLoader"
     "LINKER:--export=QJS_Load"
     "LINKER:--export=QJS_Eval"
     "LINKER:--export=QJS_Compile"

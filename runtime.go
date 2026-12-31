@@ -400,7 +400,12 @@ func (r *Runtime) instantiate(shared wazero.CompiledModule, qjsBytes []byte) (er
 	r.gate.enter()
 	defer r.gate.leave()
 
-	ctx, config := r.option.Context, r.option.moduleConfig(r.gate.sleep)
+	ctx := r.option.Context
+
+	config, err := r.option.moduleConfig(r.gate.sleep)
+	if err != nil {
+		return err
+	}
 
 	if shared != nil && !compilePerRuntime.Load() {
 		if r.module, err = r.wrt.InstantiateModule(ctx, shared, config); err == nil {
@@ -442,6 +447,10 @@ func (r *Runtime) initializeRuntime() {
 
 	if r.option.MaxExecutionTime > 0 {
 		r.deadlinePtr = uint32(r.call("QJS_ExecDeadline"))
+	}
+
+	if r.option.ModuleLoader != nil {
+		r.context.setModuleLoader(r.option.ModuleLoader)
 	}
 }
 

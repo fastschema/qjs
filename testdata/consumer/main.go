@@ -4,7 +4,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"reflect"
 
@@ -31,7 +33,13 @@ func check[T any](ctx *qjs.Context, code string, expected T) {
 }
 
 func main() {
-	rt, err := qjs.New(qjs.Option{DisableFilesystem: true})
+	rt, err := qjs.New(qjs.Option{ModuleLoader: func(name string) (string, error) {
+		if name == "lib/numbers.js" {
+			return "export const one = 1; export default [1, 2]", nil
+		}
+
+		return "", fs.ErrNotExist
+	}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -67,6 +75,25 @@ func main() {
 	check(ctx, "alice", alice)
 	check[any](ctx, "alice", alice)
 	check(ctx, "count(alice, [{}, {}], 1, 'a')", 5)
+
+	exports, err := ctx.Eval("lib/numbers.js", qjs.FlagExports())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	numbers, err := qjs.ToGoValue[map[string]any](exports)
+	if err != nil || !reflect.DeepEqual(numbers, map[string]any{"one": int64(1), "default": []any{int64(1), int64(2)}}) {
+		log.Fatalf("exports: got %v (%v)", numbers, err)
+	}
+
+	exports.Free()
+
+	errCause := errors.New("cause")
+	ctx.SetFunc("fail", func(*qjs.This) (*qjs.Value, error) { return nil, errCause })
+
+	if _, err = ctx.Eval("fail.js", qjs.Code("fail()")); !errors.Is(err, errCause) {
+		log.Fatalf("the Go error is lost: %v", err)
+	}
 
 	number := qjs.GoNumberToJs(ctx, uint8(7))
 	fmt.Println("ok", number.Int32())

@@ -33,8 +33,8 @@ func TestEvalOptions(t *testing.T) {
 			_ = os.Chdir(originalCwd)
 		})
 
-		t.Run("default_cwd_from_os_getwd", func(t *testing.T) {
-			runtime, err := qjs.New()
+		t.Run("current_directory", func(t *testing.T) {
+			runtime, err := qjs.New(qjs.Option{CWD: "."})
 			require.NoError(t, err)
 			runtime.Close()
 		})
@@ -65,7 +65,7 @@ func TestEvalOptions(t *testing.T) {
 			err = os.RemoveAll(subDir)
 			require.NoError(t, err)
 
-			_, err = qjs.New()
+			_, err = qjs.New(qjs.Option{CWD: "."})
 			_ = os.Chdir(originalCwd)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "failed to get runtime options")

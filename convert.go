@@ -68,8 +68,8 @@ func attachGoValue(c *Context, value *Value, v any, static reflect.Type) {
 	var entry any
 
 	switch {
-	case rtype.Kind() == reflect.Func:
-		return // The function has its own reference.
+	case rtype.Kind() == reflect.Func || rtype.Implements(ErrRType):
+		return // The function and the error have their own reference.
 	case keepsIdentity(v, rtype):
 		entry = v
 	case needsTypeHint(v, static):

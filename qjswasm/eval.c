@@ -120,24 +120,33 @@ static JSValue load_buf(JSContext *ctx, QJSEvalOptions opts, int flags, bool eva
     return module_val;
 }
 
-/* Create a JSON module with the parsed JSON as default export */
-static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_name)
+/* Compiles the source code of a module. The code must end with a NUL byte. */
+static JSModuleDef *compile_module(JSContext *ctx, const char *code, size_t len, const char *module_name, bool is_file)
 {
-    JSModuleDef *m;
-    size_t buf_len;
-    uint8_t *buf;
-    JSValue json_val, func_val;
+    JSValue func_val = JS_Eval(ctx, code, len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(func_val))
+        return NULL;
 
-    buf = js_load_file(ctx, &buf_len, module_name);
-    if (!buf)
+    if (js_module_set_import_meta(ctx, func_val, is_file, false) < 0)
     {
-        JS_ThrowReferenceError(ctx, "could not load JSON module filename '%s'", module_name);
+        JS_FreeValue(ctx, func_val);
         return NULL;
     }
 
+    /* The context keeps the module. */
+    JSModuleDef *m = JS_VALUE_GET_PTR(func_val);
+    JS_FreeValue(ctx, func_val);
+    return m;
+}
+
+/* Create a JSON module with the parsed JSON as default export */
+static JSModuleDef *compile_json_module(JSContext *ctx, const char *json, size_t len, const char *module_name, bool is_file)
+{
+    JSModuleDef *m;
+    JSValue json_val;
+
     /* Parse the JSON content */
-    json_val = JS_ParseJSON(ctx, (char *)buf, buf_len, module_name);
-    js_free(ctx, buf);
+    json_val = JS_ParseJSON(ctx, json, len, module_name);
     if (JS_IsException(json_val))
         return NULL;
 
@@ -174,9 +183,7 @@ static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_nam
     }
     snprintf(module_source, source_len, module_source_template, json_string);
 
-    /* Compile the module */
-    func_val = JS_Eval(ctx, module_source, strlen(module_source), module_name,
-                       JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    m = compile_module(ctx, module_source, strlen(module_source), module_name, is_file);
 
     /* Cleanup */
     free(module_source);
@@ -184,25 +191,78 @@ static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_nam
     JS_FreeValue(ctx, json_str);
     JS_FreeValue(ctx, json_val);
 
-    if (JS_IsException(func_val))
-        return NULL;
+    return m;
+}
 
-    /* Set import.meta */
-    if (js_module_set_import_meta(ctx, func_val, true, false) < 0)
+static JSModuleDef *js_module_loader_json(JSContext *ctx, const char *module_name)
+{
+    size_t buf_len;
+    uint8_t *buf = js_load_file(ctx, &buf_len, module_name);
+    if (!buf)
     {
-        JS_FreeValue(ctx, func_val);
+        JS_ThrowReferenceError(ctx, "could not load JSON module filename '%s'", module_name);
         return NULL;
     }
 
-    /* Return the compiled module */
-    m = JS_VALUE_GET_PTR(func_val);
-    JS_FreeValue(ctx, func_val);
+    JSModuleDef *m = compile_json_module(ctx, (char *)buf, buf_len, module_name, true);
+    js_free(ctx, buf);
     return m;
+}
+
+/* The Go function that returns the source code of modules. 0 is not a valid object. */
+static JSValue go_module_loader;
+
+/* Sets the function that is asked for modules before the file system. It takes the
+ * name, and returns undefined for a module that it does not know. */
+void QJS_SetModuleLoader(JSContext *ctx, JSValue loader)
+{
+    qjs_free_module_loader(ctx);
+    go_module_loader = JS_DupValue(ctx, loader);
+}
+
+void qjs_free_module_loader(JSContext *ctx)
+{
+    if (go_module_loader)
+        JS_FreeValue(ctx, go_module_loader);
+    go_module_loader = 0;
+}
+
+/* Loads a module from Go. Returns false if Go does not know it. The module is NULL
+ * when there is an exception. */
+static bool load_go_module(JSContext *ctx, const char *module_name, JSModuleDef **module)
+{
+    *module = NULL;
+    JSValue name = JS_NewString(ctx, module_name);
+    if (JS_IsException(name))
+        return true;
+
+    JSValue source = JS_Call(ctx, go_module_loader, JS_UNDEFINED, 1, &name);
+    JS_FreeValue(ctx, name);
+    if (JS_IsUndefined(source))
+        return false;
+    if (JS_IsException(source))
+        return true;
+
+    size_t len;
+    const char *code = JS_ToCStringLen(ctx, &len, source);
+    JS_FreeValue(ctx, source);
+    if (!code)
+        return true;
+
+    *module = js__has_suffix(module_name, ".json")
+                  ? compile_json_module(ctx, code, len, module_name, false)
+                  : compile_module(ctx, code, len, module_name, false);
+    JS_FreeCString(ctx, code);
+    return true;
 }
 
 /* Module loader with support for appending common suffixes and JSON modules */
 JSModuleDef *QJS_ModuleLoader(JSContext *ctx, const char *module_name, void *opaque)
 {
+    JSModuleDef *go_module;
+    if (go_module_loader && load_go_module(ctx, module_name, &go_module))
+        return go_module;
+
     module_name = detect_entry_point((char *)module_name);
     if (!module_name)
         return NULL;
@@ -251,7 +311,8 @@ JSValue QJS_Load(JSContext *ctx, QJSEvalOptions opts)
     return module_val;
 }
 
-/* Evaluates a module with support for promises and default exports */
+/* Evaluates a module with support for promises. Returns the default export, or an
+ * object with all exports if the options ask for it. */
 static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
 {
     JSValue module_val = QJS_Load(ctx, opts);
@@ -268,6 +329,12 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
 
     JSModuleDef *module_def = JS_VALUE_GET_PTR(module_val);
     JSValue ns = JS_GetModuleNamespace(ctx, module_def);
+    if (opts.exports || JS_IsException(ns))
+    {
+        JS_FreeValue(ctx, result);
+        return ns;
+    }
+
     JSAtom default_atom = JS_NewAtom(ctx, "default");
     JSValue default_export = JS_GetProperty(ctx, ns, default_atom);
     JS_FreeAtom(ctx, default_atom);
@@ -416,7 +483,8 @@ QJSEvalOptions *QJS_CreateEvalOption(void *buf, size_t buf_len, uint8_t *bytecod
     opts->bytecode_buf = bytecode_buf;
     opts->bytecode_len = bytecode_len;
     opts->filename = filename;
-    opts->eval_flags = eval_flags;
+    opts->eval_flags = eval_flags & ~QJS_EVAL_FLAG_EXPORTS;
+    opts->exports = (eval_flags & QJS_EVAL_FLAG_EXPORTS) != 0;
 
     return opts;
 }

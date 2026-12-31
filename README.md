@@ -405,6 +405,45 @@ fmt.Printf("Default Add: %.d\n", result.GetPropertyStr("defaultAdd").Int32())
 result.Free()
 ```
 
+**Named exports**
+
+`Eval` returns the default export of a module. Use `FlagExports` to get an object with all exports:
+
+```go
+exports, err := ctx.Eval("greet.js", qjs.Code(`
+	export function greet(name) { return "Hello, " + name; }
+	export const version = 2;
+`), qjs.FlagExports())
+if err != nil {
+	log.Fatal(err)
+}
+defer exports.Free()
+
+greeting, err := exports.Invoke("greet", "Alice") // Hello, Alice
+```
+
+**Modules that are not files**
+
+Set `ModuleLoader` to return the source code of the modules that scripts import, for example from a database. Return `fs.ErrNotExist` for an unknown module, which is then loaded from `CWD` or `FS`, if one of them is set.
+
+```go
+modules := map[string]string{
+	"main.js":     `import { add } from './lib/math.js'; export default add(1, 2)`,
+	"lib/math.js": `export const add = (a, b) => a + b`,
+}
+
+rt, err := qjs.New(qjs.Option{
+	ModuleLoader: func(name string) (string, error) {
+		if code, ok := modules[name]; ok {
+			return code, nil
+		}
+		return "", fs.ErrNotExist
+	},
+})
+// ...
+result, err := rt.Eval("main.js", qjs.TypeModule()) // 3
+```
+
 ### Bytecode Compilation
 
 ```go
@@ -599,6 +638,19 @@ func main() {
 - Dates have a precision of milliseconds and are converted to UTC. Integers above 2<sup>53</sup> lose precision.
 - An invalid `Date` and a value with more than 10000 nested levels can not be converted, and `ToGoValue` returns an error.
 
+**Errors**
+
+When a Go function returns an error, the script receives an `Error` with the same message. If the script does not catch it, or throws it again, `errors.Is` and `errors.As` find the original error in the error that `Eval` or `Invoke` returns:
+
+```go
+ctx.SetFunc("load", func(this *qjs.This) (*qjs.Value, error) {
+	return nil, sql.ErrNoRows
+})
+
+_, err := ctx.Eval("a.js", qjs.Code(`load()`))
+errors.Is(err, sql.ErrNoRows) // true
+```
+
 ### Pool
 
 ```go
@@ -745,9 +797,10 @@ qjs.ToJsValue(ctx, goValue)             // Convert Go value to JS (auto-detects 
 
 ```go
 type Option struct {
-    CWD                string  // Host directory that scripts see as "/", default: working directory
+    CWD                string  // Host directory that scripts see as "/", default: no access to files
     FS                 fs.FS   // Read-only file system, used instead of CWD
-    DisableFilesystem  bool    // No file access for scripts
+    ModuleLoader       func(name string) (string, error) // Returns the source code of a module
+    ModuleConfig       func(wazero.ModuleConfig) wazero.ModuleConfig // Changes the clock, environment, ...
     MaxStackSize       int     // Stack size limit in bytes, default and maximum: 1 MiB
     MemoryLimit        int     // Memory usage limit  
     MaxExecutionTime   int     // Time limit in milliseconds for each call into the runtime
@@ -767,7 +820,8 @@ type Option struct {
 
 **Security**
 
-- **File access is limited to one directory.** By default this is the working directory, and scripts can read, change and delete the files in it. Set `CWD` to another directory, use `FS` for a read-only file system, or set `DisableFilesystem` when you run code that you do not trust.
+- **No file access by default.** Set `FS` to give scripts a read-only file system. Set `CWD` to give them a directory, for example `"."` for the working directory. Scripts can read, change and delete the files in it.
+- **The system clock is available** to scripts. Use `ModuleConfig` to replace it, for example with `config.WithWalltime(...)`. Environment variables are only visible if you add them with `config.WithEnv(...)`.
 - **Set `MemoryLimit` and `MaxExecutionTime`** for code that you do not trust. There is no limit by default.
 - **No network access** from JavaScript (unless explicitly allowed).
 - **Contained memory** - QuickJS runs in WebAssembly and can not access the memory of the Go process.
@@ -785,7 +839,7 @@ type Option struct {
 - Each evaluation of a module keeps about 1 KB until the runtime is closed. Evaluate a module once and call its functions, or use a new runtime from time to time.
 - Don't free a value after you pass it to `SetProperty`, `SetPropertyStr` or `SetPropertyIndex` – the object owns it.
 - Don't use a promise after `Await()` – it is released, and `Free()` has no effect.
-- After an error that matches `qjs.ErrRuntimeUnusable`, the runtime can only be closed. `Pool.Put` does this for you.
+- When `rt.IsUsable()` returns false, for example after its context was canceled, the runtime can only be closed. `Pool.Put` does this for you. The error of the failed call matches `qjs.ErrRuntimeUnusable`.
 
 ```go
 // Correct pattern

@@ -1,4 +1,5 @@
 #include "qjs.h"
+#include <wasi/libc-environ.h>
 
 JSContext *New_QJSContext(JSRuntime *rt)
 {
@@ -24,6 +25,9 @@ QJSRuntime *New_QJS(
 #ifdef QJS_DEBUG_RUNTIME_ADDRESS
   randomize_address_space();
 #endif
+
+  /* The module has no start function that reads the environment variables. */
+  __wasilibc_initialize_environ();
 
   runtime = JS_NewRuntime();
 

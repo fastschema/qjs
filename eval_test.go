@@ -130,7 +130,7 @@ func testLoadOperations(t *testing.T) {
 func runEvalTests(t *testing.T, tests []evalTest, basePath string) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(qjs.New())
+			rt := must(qjs.New(qjs.Option{CWD: "."}))
 			defer rt.Close()
 
 			if test.prepare != nil {
@@ -181,7 +181,7 @@ func runEvalTests(t *testing.T, tests []evalTest, basePath string) {
 
 func runCompileTests(t *testing.T, tests []evalTest, basePath string) {
 	t.Run("compile_error", func(t *testing.T) {
-		rt := must(qjs.New())
+		rt := must(qjs.New(qjs.Option{CWD: "."}))
 		defer rt.Close()
 
 		_, err := rt.Compile("compile_error.js", qjs.Code("const a = ("))
@@ -190,7 +190,7 @@ func runCompileTests(t *testing.T, tests []evalTest, basePath string) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(qjs.New())
+			rt := must(qjs.New(qjs.Option{CWD: "."}))
 			defer rt.Close()
 
 			testFile := path.Join(basePath, test.file)
@@ -224,7 +224,7 @@ func runCompileTests(t *testing.T, tests []evalTest, basePath string) {
 func runLoadTests(t *testing.T, tests []evalTest, basePath string) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			rt := must(qjs.New())
+			rt := must(qjs.New(qjs.Option{CWD: "."}))
 			defer rt.Close()
 
 			if test.prepare != nil {
