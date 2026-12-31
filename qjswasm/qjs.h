@@ -169,6 +169,9 @@ JSValue QJS_NewFloat64(JSContext *ctx, uint64_t bits);
 uint64_t *QJS_AtomToCString(JSContext *ctx, JSAtom atom);
 
 uint64_t *QJS_GetOwnPropertyNames(JSContext *ctx, JSValue v);
+int qjs_init_collections(JSContext *ctx);
+void qjs_free_collections(JSContext *ctx);
+JSValue QJS_GetEntries(JSContext *ctx, JSValue obj);
 JSValue QJS_ParseJSON(JSContext *ctx, const char *buf, size_t len);
 JSValue QJS_NewBool(JSContext *ctx, int val);
 uint64_t *QJS_GetArrayBuffer(JSContext *ctx, JSValue obj);

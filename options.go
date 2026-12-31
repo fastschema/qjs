@@ -61,6 +61,7 @@ type Option struct {
 	// clock, the source of random numbers or environment variables. It receives the
 	// configuration that qjs has prepared and returns the one to use. Other goroutines
 	// can not use the runtime while a script sleeps if it replaces the nanosleep function.
+	// MaxExecutionTime is measured with the nanotime function.
 	ModuleConfig      func(config wazero.ModuleConfig) wazero.ModuleConfig
 	StartFunctionName string
 	Context           context.Context

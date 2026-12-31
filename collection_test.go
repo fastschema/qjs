@@ -740,3 +740,27 @@ func TestSet(t *testing.T) {
 		})
 	})
 }
+
+func TestConvertCollections(t *testing.T) {
+	rt := must(qjs.New())
+	defer rt.Close()
+
+	value, err := rt.Eval("test.js", qjs.Code(`[
+		new Map([["a", 1], ["b", new Set([1, "x", null])]]),
+		new Set([new Map([["c", [true]]]), 2]),
+		new Map(),
+		new Set(),
+	]`))
+	require.NoError(t, err)
+
+	defer value.Free()
+
+	got, err := qjs.ToGoValue[any](value)
+	require.NoError(t, err)
+	assert.Equal(t, []any{
+		map[string]any{"a": int64(1), "b": []any{int64(1), "x", nil}},
+		[]any{map[string]any{"c": []any{true}}, int64(2)},
+		map[string]any{},
+		[]any{},
+	}, got)
+}

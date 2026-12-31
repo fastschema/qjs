@@ -248,13 +248,51 @@ func eachEntry(obj ObjectOrMap, fn func(key, value *Value) error) error {
 		return err == nil
 	}
 
-	if value, ok := obj.(*Value); ok {
-		if listErr := value.eachProperty(visit); listErr != nil {
-			return listErr
-		}
-	} else {
+	var listErr error
+
+	switch obj := obj.(type) {
+	case *Value:
+		listErr = obj.eachProperty(visit)
+	case *Map:
+		listErr = obj.eachEntry(visit)
+	default:
 		obj.ForEach(func(key, value *Value) { visit(key, value) })
 	}
 
+	if listErr != nil {
+		return listErr
+	}
+
 	return err
+}
+
+// entries returns an array with the values of a Set, or with the keys and values of a
+// Map in turn.
+func (v *Value) entries() (*Array, error) {
+	entries := v.Call("QJS_GetEntries", v.Ctx(), v.Raw())
+	if entries.isException() {
+		return nil, v.context.Exception()
+	}
+
+	return NewArray(entries), nil
+}
+
+// eachEntry calls fn for the entries of the Map, until it returns false.
+func (m *Map) eachEntry(fn func(key, value *Value) bool) error {
+	entries, err := m.entries()
+	if err != nil {
+		return err
+	}
+	defer entries.Free()
+
+	next := true
+	for i, size := int64(0), entries.Len(); next && i < size; i += 2 {
+		key, value := entries.Get(i), entries.Get(i+1)
+		next = fn(key, value)
+
+		value.Free()
+		key.Free()
+	}
+
+	return nil
 }
