@@ -110,7 +110,7 @@ func (c *Context) setModuleLoader(loader func(name string) (string, error)) {
 			return nil, fmt.Errorf("failed to load module %s: %w", name, err)
 		}
 
-		return c.NewString(code), nil
+		return this.context.NewString(code), nil
 	})
 	defer fn.Free()
 

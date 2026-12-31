@@ -744,6 +744,67 @@ import "github.com/fastschema/qjs"
                            QJS
 ```
 
+### Snapshots
+
+A snapshot holds the state of a runtime after its scripts have run. Creating a runtime from a snapshot is much faster than creating a new one and running the scripts again. Use it when each request needs a clean runtime:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/fastschema/qjs"
+)
+
+func main() {
+	rt, err := qjs.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err = rt.Eval("setup.js", qjs.Code(`
+		let count = 0;
+		function handle(name) { return "Hello " + name + ", request " + ++count; }
+	`)); err != nil {
+		log.Fatal(err)
+	}
+
+	snapshot, err := rt.Snapshot()
+	if err != nil {
+		log.Fatal(err)
+	}
+	rt.Close()
+
+	// Put gives a runtime the state of the snapshot again.
+	pool := snapshot.NewPool(3)
+
+	for _, name := range []string{"Alice", "Bob"} {
+		rt, err := pool.Get()
+		if err != nil {
+			log.Fatal(err)
+		}
+
+		result, err := rt.Eval("request.js", qjs.Code(fmt.Sprintf("handle(%q)", name)))
+		if err != nil {
+			log.Fatal(err)
+		}
+
+		fmt.Println(result.String()) // always "request 1"
+		result.Free()
+		pool.Put(rt)
+	}
+}
+```
+
+- `snapshot.New()` creates a runtime without a pool. `snapshot.Recycle(rt)` closes a runtime and returns a new one that uses the same memory.
+- The runtimes have the options of the original runtime, but their own random numbers and `performance.now()`.
+- Go functions are shared by all runtimes of a snapshot. They must be safe for concurrent use, and must use `this.Context()` instead of the context of the original runtime. Set functions that need values of the current request in the setup functions of `snapshot.NewPool`.
+- Do not use a runtime or its values after `pool.Put(rt)` or `snapshot.Recycle(rt)`.
+- Files that scripts have opened are not part of a snapshot.
+- `rt.Snapshot()` returns an error if the runtime was created with `DisableBuildCache` or `ProxyFunction`. Such a runtime has its own compiled QuickJS module, which is released when the runtime is closed, but the runtimes of a snapshot need to share it. Most programs do not set these options.
+
 ## API Reference
 
 ### Core Types
@@ -754,6 +815,7 @@ import "github.com/fastschema/qjs"
 | `Context` | JavaScript execution context |
 | `Value` | JavaScript value wrapper |
 | `Pool` | Runtime pool for performance |
+| `Snapshot` | State of a runtime, to create more runtimes quickly |
 | `ProxyRegistry` | Thread-safe registry for ProxyValue objects |
 
 ### Key Methods
@@ -765,6 +827,8 @@ rt.Close()                               // Cleanup runtime
 ctx.Eval(filename, code, flags...)        // Execute JavaScript
 rt.Load(filename, code)                  // Load module
 rt.Compile(filename, code)               // Compile to bytecode
+snapshot, err := rt.Snapshot()           // Save the state of the runtime
+rt, err := snapshot.New()                // Create a runtime with this state
 ...
 
 // Context Operations  
@@ -812,7 +876,7 @@ type Option struct {
 ## Performance & Security
 
 **Optimization Tips:**
-1. Use runtime pools for concurrent applications.
+1. Use runtime pools for concurrent applications. If each request needs a clean runtime, use the pool of a [snapshot](#snapshots).
 2. Compile frequently-used scripts to bytecode.
 3. Use ProxyValue for large objects or shared state to avoid serialization overhead.
 4. Minimize small object conversions between Go and JS - prefer ProxyValue for complex types.

@@ -279,6 +279,7 @@ func (c *Context) Exception() error {
 
 // Throw throws a value as an exception. It takes ownership of v.
 func (c *Context) Throw(v *Value) *Value {
+	c.runtime.mustAccept(v)
 	v.handle.disown()
 
 	return c.Call("JS_Throw", c.Raw(), v.Raw())
@@ -358,6 +359,10 @@ func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (value *Value, 
 	defer runtime.KeepAlive(fn)
 	defer runtime.KeepAlive(this)
 	defer runtime.KeepAlive(args)
+
+	if !c.runtime.accepts(fn, this) || !c.runtime.accepts(args...) {
+		return nil, errOtherRuntime
+	}
 
 	argc, argvPtr := createJsCallArgs(c, args...)
 	defer c.FreeHandle(argvPtr)

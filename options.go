@@ -81,9 +81,13 @@ type Option struct {
 	MaxExecutionTime int
 	GCThreshold      int
 	QuickJSWasmBytes []byte
-	ProxyFunction    any
-	Stdout           io.Writer
-	Stderr           io.Writer
+	// ProxyFunction replaces the function that calls the Go functions of scripts, so
+	// SetFunc, SetAsyncFunc and ModuleLoader do not work with it.
+	//
+	// Deprecated: Do not set this option. It will be removed.
+	ProxyFunction any
+	Stdout        io.Writer
+	Stderr        io.Writer
 }
 
 // EvalOption configures JavaScript evaluation behavior in QuickJS context.
@@ -291,7 +295,7 @@ func (o Option) canLoadFiles() bool {
 	return o.CWD != "" || o.FS != nil || o.ModuleConfig != nil
 }
 
-func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option, err error) {
+func getRuntimeOption(options ...Option) (option Option, err error) {
 	if len(options) == 0 {
 		option = Option{}
 	} else {
@@ -311,10 +315,6 @@ func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option
 
 	if option.Context == nil {
 		option.Context = context.Background()
-	}
-
-	if option.ProxyFunction == nil {
-		option.ProxyFunction = createFuncProxyWithRegistry(registry)
 	}
 
 	if option.Stdout == nil {

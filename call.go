@@ -142,7 +142,7 @@ func (r *Runtime) exec(name string, args ...uint64) uint64 {
 
 	fn := functions[name]
 	if fn == nil {
-		if fn = r.module.ExportedFunction(name); fn == nil {
+		if fn = r.instance.module.ExportedFunction(name); fn == nil {
 			panic(fmt.Errorf("WASM function %s not found", name))
 		}
 

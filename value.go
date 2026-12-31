@@ -173,6 +173,8 @@ func (v *Value) GetOwnProperties() []OwnProperty {
 }
 
 func (v *Value) GetProperty(name *Value) *Value {
+	v.context.runtime.mustAccept(name)
+
 	defer runtime.KeepAlive(name)
 
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
@@ -184,6 +186,8 @@ func (v *Value) GetProperty(name *Value) *Value {
 // SetProperty sets the value of the property with the given name.
 // It takes ownership of val, so val must not be freed. The name is not consumed.
 func (v *Value) SetProperty(name, val *Value) {
+	v.context.runtime.mustAccept(name, val)
+
 	defer runtime.KeepAlive(name)
 
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
@@ -207,6 +211,8 @@ func (v *Value) GetPropertyStr(name string) *Value {
 // It takes ownership of val, so val must not be freed.
 func (v *Value) SetPropertyStr(name string, val *Value) {
 	if val != nil {
+		v.context.runtime.mustAccept(val)
+
 		defer runtime.KeepAlive(v)
 
 		val.handle.disown()
@@ -272,6 +278,8 @@ func (v *Value) InvokeJS(fname string, args ...*Value) (value *Value, err error)
 // SetPropertyIndex sets the value of the property with the given index.
 // It takes ownership of val, so val must not be freed.
 func (v *Value) SetPropertyIndex(index int64, val *Value) {
+	v.context.runtime.mustAccept(val)
+
 	val.handle.disown()
 	v.Call("JS_SetPropertyUint32", v.Ctx(), v.Raw(), uint64(index), val.Raw())
 }

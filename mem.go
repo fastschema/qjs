@@ -102,12 +102,12 @@ func (m *Mem) ReadUint8(ptr uint32) (uint8, error) {
 
 	defer m.hold()()
 
-	v, ok := m.mem.ReadByte(ptr)
+	data, ok := m.mem.Read(ptr, 1)
 	if !ok {
 		return 0, ErrIndexOutOfRange
 	}
 
-	return v, nil
+	return data[0], nil
 }
 
 // ReadUint32 reads a 32-bit unsigned integer from WebAssembly memory at the specified address.
@@ -163,7 +163,7 @@ func (m *Mem) WriteUint8(ptr uint32, v uint8) error {
 
 	defer m.hold()()
 
-	if ok := m.mem.WriteByte(ptr, v); !ok {
+	if ok := m.mem.Write(ptr, []byte{v}); !ok {
 		return ErrIndexOutOfRange
 	}
 

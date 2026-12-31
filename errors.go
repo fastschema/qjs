@@ -44,6 +44,10 @@ var errGoexit = errors.New("the goroutine has exited")
 
 var errNilModuleConfig = errors.New("Option.ModuleConfig returned nil")
 
+// errOtherRuntime happens for example when a Go function uses a context that it has not
+// got from This.
+var errOtherRuntime = errors.New("the value belongs to another runtime, use the context of This")
+
 // errNotInitialized happens when there is too little memory or no source of random numbers.
 var errNotInitialized = errors.New("QuickJS could not be initialized")
 
