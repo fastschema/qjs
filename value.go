@@ -330,7 +330,11 @@ func (v *Value) ToByteArray() []byte {
 func (v *Value) Exception() error {
 	message := v.String()
 
-	if stack, err := v.getProperty("stack"); err == nil {
+	stack := v.GetPropertyStr("stack")
+	if stack.isException() {
+		// Drop the exception. Only the message of v is needed.
+		v.context.Call("JS_GetException", v.Ctx()).Free()
+	} else {
 		defer stack.Free()
 
 		if stack.IsString() {
