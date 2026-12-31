@@ -73,9 +73,6 @@ JSValue QJS_CloneValue(JSContext *ctx, JSValue val);
 JSContext *QJS_GetContext(QJSRuntime *qjs);
 JSRuntime *JS_GetRuntime(JSContext *ctx);
 
-JSValue InvokeFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-JSValue InvokeAsyncFunctionProxy(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
-
 // Headers for GO exported functions
 // JSValue goFunctionProxy(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv);
 // JSValue goAsyncFunctionProxy(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv);
@@ -100,7 +97,9 @@ extern int qjs_host_depth;
 void qjs_drop_exception(JSContext *ctx);
 int qjs_init_go_values(JSContext *ctx);
 void qjs_free_go_values(JSContext *ctx);
-void qjs_free_function_factories(JSContext *ctx);
+int qjs_init_go_functions(JSContext *ctx);
+void qjs_free_go_functions(JSContext *ctx);
+uint64_t qjs_go_function_id(JSValueConst val);
 bool qjs_is_go_value_atom(JSAtom atom);
 bool qjs_is_proxy_value(JSContext *ctx, JSValueConst obj);
 JSValue qjs_new_go_value(JSContext *ctx, uint64_t id);

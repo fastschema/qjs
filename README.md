@@ -43,39 +43,25 @@ QJS allows you to run JavaScript code safely and efficiently, with full support 
 
 ## Benchmarks
 
-### Factorial Calculation
+JavaScript engines for Go that do not need CGO, measured in December 2026 with the same program:
 
-Computing factorial(10) 1,000,000 times
+| Engine | V8 benchmark suite 7 (higher is better) | Process 2 KB of JSON | Call a Go function | Clean runtime with a loaded library | Go version |
+| --- | --- | --- | --- | --- | --- |
+| **QJS** | 540 | 300 µs | 0.8 µs | **50 µs** | **1.22** |
+| [goja](https://github.com/dop251/goja) | 480 | 145 µs | 0.1 µs | 800 µs | 1.26 |
+| [sobek](https://github.com/grafana/sobek) | 330 | 190 µs | 0.1 µs | 1,300 µs | 1.26 |
+| [modernc.org/quickjs](https://pkg.go.dev/modernc.org/quickjs) v0.28.0 | 850 | 160 µs | 0.3 µs | 6,800 µs | 1.26 |
+| [moejs](https://github.com/MoeForge/moejs) v0.1.1 | 2,900 | 35 µs | 0.05 µs | 500 µs | 1.25 |
+| [beastjs](https://github.com/liustack/beastjs) v0.36.6 | 3,000 | 40 µs | 0.2 µs | 2,900 µs | 1.26 |
+| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 | 3,800 | **30 µs** | 0.2 µs | 1,100 µs | 1.25 |
+| [ekuma](https://github.com/hajimehoshi/ekuma) v0.6.1 | **4,200** | 60 µs | 0.07 µs | 1,600 µs | 1.27 |
 
-| Iteration | GOJA | ModerncQuickJS | QJS |
-| --- | --- | --- | --- |
-| 1 | 1.128s | 1.897s | 737.635ms |
-| 2 | 1.134s | 1.936s | 742.670ms |
-| 3 | 1.123s | 1.898s | 738.737ms |
-| 4 | 1.120s | 1.900s | 754.692ms |
-| 5 | 1.132s | 1.918s | 756.924ms |
-| Average | 1.127s | 1.910s | **746.132ms** |
-| Total | 5.637s | 9.549s | **3.731s** |
-| Speed | 1.51x | 2.56x | 1.00x |
+- *Clean runtime with a loaded library* is the time to get a runtime that no other request has used, with a library of 400 functions and classes, and to call one small function. QJS uses a [snapshot](#snapshots). The other engines run the library each time.
+- The results are rounded, and can change by about 15% between two runs.
 
-*Benchmarks run on AMD Ryzen 7 7840HS, 32GB RAM, Linux*
+QJS is a good choice when scripts must not share state between requests, when you want them to run inside the sandbox of a WebAssembly module, or when you need an older Go version. For scripts that mostly calculate, the newest engines are much faster.
 
-### AreWeFastYet V8-V7
-
-| Metric | GOJA | ModerncQuickJS | QJS |
-| --- | --- | --- | --- |
-| Richards | 345 | 189 | **434** |
-| DeltaBlue | 411 | 205 | **451** |
-| Crypto | 203 | 305 | **393** |
-| RayTrace | 404 | 347 | **488** |
-| EarleyBoyer | 779 | 531 | **852** |
-| RegExp | **381** | 145 | 142 |
-| Splay | 1289 | 856 | **1408** |
-| NavierStokes | 324 | 436 | **588** |
-| Score (version 7) | 442 | 323 | **498** |
-| Duration (seconds) | 78.349s | 97.240s | **72.004s** |
-
-*Benchmarks run on AMD Ryzen 7 7840HS, 32GB RAM, Linux*
+*Benchmarks run on AMD Ryzen 7 7840HS, Go 1.27.5, Linux (container)*
 
 ## Example Usage
 

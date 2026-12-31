@@ -67,7 +67,7 @@ QJSRuntime *New_QJS(
   }
 
   // Initialize the classes for Go values
-  if (qjs_init_go_values(ctx) < 0 || init_qjs_proxy_value_class(ctx) < 0 || qjs_init_collections(ctx) < 0 || qjs_init_state(ctx) < 0)
+  if (qjs_init_go_values(ctx) < 0 || qjs_init_go_functions(ctx) < 0 || init_qjs_proxy_value_class(ctx) < 0 || qjs_init_collections(ctx) < 0 || qjs_init_state(ctx) < 0)
   {
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
