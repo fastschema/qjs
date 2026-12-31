@@ -45,7 +45,7 @@ void qjs_free_go_values(JSContext *ctx)
   JS_FreeAtom(ctx, go_value_atom);
   JS_FreeValue(ctx, proxy_value_proto);
   proxy_value_proto = JS_UNDEFINED;
-  qjs_free_function_factories(ctx);
+  qjs_free_go_functions(ctx);
   qjs_free_module_loader(ctx);
 }
 
@@ -117,6 +117,10 @@ uint64_t QJS_GetGoValueID(JSContext *ctx, JSValue obj)
   /* A trap of a proxy would run a script. */
   if (!JS_IsObject(obj) || JS_IsProxy(obj))
     return 0;
+
+  uint64_t func_id = qjs_go_function_id(obj);
+  if (func_id)
+    return func_id;
 
   int result = JS_GetOwnProperty(ctx, &desc, obj, go_value_atom);
   if (result < 0)
