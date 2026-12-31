@@ -8,3 +8,8 @@ updates:
   directory: /
   schedule:
     interval: daily
+  ignore:
+  # Newer versions need a newer version of Go. With v1.12.0, runtimes can also not
+  # share the compiled module, which makes it about 6 times slower to create one.
+  - dependency-name: github.com/tetratelabs/wazero
+    versions: ['>= 1.10.0']
