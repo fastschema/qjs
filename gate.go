@@ -1,7 +1,6 @@
 package qjs
 
 import (
-	"context"
 	"sync"
 	"time"
 )
@@ -142,7 +141,7 @@ func (g *gate) addSleeping(n int) {
 }
 
 // hostWait is the host function that the WASM module calls to wait for work.
-func (r *Runtime) hostWait(_ context.Context, ms uint32) {
+func (r *Runtime) hostWait(ms uint32) {
 	var done <-chan struct{}
 	// Without this option the script goes on when the context is done.
 	if r.option.CloseOnContextDone {

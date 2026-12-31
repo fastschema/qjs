@@ -13,6 +13,20 @@ JSContext *New_QJSContext(JSRuntime *rt)
   return ctx;
 }
 
+void qjs_set_limits(JSRuntime *runtime, size_t memory_limit, size_t max_stack_size, size_t gc_threshold)
+{
+  if (memory_limit > 0)
+    JS_SetMemoryLimit(runtime, memory_limit);
+
+  if (gc_threshold > 0)
+    JS_SetGCThreshold(runtime, gc_threshold);
+
+  /* QuickJS must report an overflow before the C stack itself runs out. */
+  if (max_stack_size == 0 || max_stack_size > QJS_WASM_MAX_JS_STACK)
+    max_stack_size = QJS_WASM_MAX_JS_STACK;
+  JS_SetMaxStackSize(runtime, max_stack_size);
+}
+
 QJSRuntime *New_QJS(
     size_t memory_limit,
     size_t max_stack_size,
@@ -34,17 +48,7 @@ QJSRuntime *New_QJS(
   if (!runtime)
     return NULL;
 
-  if (memory_limit > 0)
-    JS_SetMemoryLimit(runtime, memory_limit);
-
-  if (gc_threshold > 0)
-    JS_SetGCThreshold(runtime, gc_threshold);
-
-  /* QuickJS must report an overflow before the C stack itself runs out. */
-  if (max_stack_size == 0 || max_stack_size > QJS_WASM_MAX_JS_STACK)
-    max_stack_size = QJS_WASM_MAX_JS_STACK;
-  JS_SetMaxStackSize(runtime, max_stack_size);
-
+  qjs_set_limits(runtime, memory_limit, max_stack_size, gc_threshold);
 
   /* setup the the worker context */
   js_std_set_worker_new_context_func(New_QJSContext);
@@ -63,7 +67,7 @@ QJSRuntime *New_QJS(
   }
 
   // Initialize the classes for Go values
-  if (qjs_init_go_values(ctx) < 0 || init_qjs_proxy_value_class(ctx) < 0 || qjs_init_collections(ctx) < 0)
+  if (qjs_init_go_values(ctx) < 0 || init_qjs_proxy_value_class(ctx) < 0 || qjs_init_collections(ctx) < 0 || qjs_init_state(ctx) < 0)
   {
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
@@ -96,6 +100,7 @@ void QJS_Free(QJSRuntime *qjs)
 {
   qjs_free_go_values(qjs->context);
   qjs_free_collections(qjs->context);
+  qjs_free_state(qjs->context);
   JS_FreeContext(qjs->context);
   JS_FreeRuntime(qjs->runtime);
   free(qjs);

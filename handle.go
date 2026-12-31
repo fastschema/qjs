@@ -288,3 +288,23 @@ func newManagedHandle(r *Runtime, raw uint64) *Handle {
 
 	return handle
 }
+
+// accepts returns false if one of the values points into the memory of another runtime.
+// Numbers, booleans, null and undefined can be used with any runtime.
+func (r *Runtime) accepts(values ...*Value) bool {
+	for _, v := range values {
+		if v != nil && v.handle != nil && v.handle.runtime != r && isRefCounted(v.handle.raw) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// mustAccept panics instead of damaging the memory of the runtime. The panic becomes a
+// JavaScript error in Go functions.
+func (r *Runtime) mustAccept(values ...*Value) {
+	if !r.accepts(values...) {
+		panic(errOtherRuntime)
+	}
+}

@@ -41,6 +41,7 @@ add_executable(qjswasm
     ../helpers.c
     ../proxy.c
     ../qjs.c
+    ../snapshot.c
 )
 
 add_qjs_libc_if_needed(qjswasm)
@@ -166,6 +167,11 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=malloc"
     "LINKER:--export=free"
     "LINKER:--export=initialize"
+
+    "LINKER:--export=QJS_PrepareSnapshot"
+    "LINKER:--export=QJS_StartCopy"
+    "LINKER:--export=QJS_EndCopy"
+    "LINKER:--wrap=__wasilibc_nocwd_openat_nomode"
 
     # The C stack is at the start of the memory, so an overflow traps instead of
     # overwriting data. Keep stack-size in sync with QJS_WASM_STACK_SIZE in qjs.h.

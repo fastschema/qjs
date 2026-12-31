@@ -5,6 +5,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"runtime"
 	"sync"
@@ -111,6 +112,14 @@ func (r *ProxyRegistry) Clear() {
 	r.mu.Lock()
 	r.proxies = make(map[uint64]any)
 	r.mu.Unlock()
+}
+
+// copyProxies returns a copy of the entries for the registry of another runtime.
+func (r *ProxyRegistry) copyProxies() map[uint64]any {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	return maps.Clone(r.proxies)
 }
 
 // JsFunctionProxy is the Go host function that will be imported by the WASM module.
@@ -248,6 +257,10 @@ func (r *Runtime) throwHeld(err error) uint64 {
 func (r *Runtime) returnHeld(this *This, result *Value) uint64 {
 	if result == nil {
 		return rawUndefined
+	}
+
+	if !r.accepts(result) {
+		return r.throwHeld(errOtherRuntime)
 	}
 
 	raw := result.Raw()

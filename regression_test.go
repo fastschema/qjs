@@ -40,8 +40,8 @@ func TestJSONStringifyReturnsIntactData(t *testing.T) {
 	rt := newTestRuntime(t, qjs.Option{})
 
 	for i := range 300 {
-		want := map[string]any{"id": float64(i), "name": strings.Repeat("đã duyệt", i%60)}
-		val, err := rt.Eval("test.js", qjs.Code(fmt.Sprintf(`({ id: %d, name: "đã duyệt".repeat(%d) })`, i, i%60)))
+		want := map[string]any{"id": float64(i), "name": strings.Repeat("approved ✓✓", i%60)}
+		val, err := rt.Eval("test.js", qjs.Code(fmt.Sprintf(`({ id: %d, name: "approved ✓✓".repeat(%d) })`, i, i%60)))
 		require.NoError(t, err)
 
 		str, err := val.JSONStringify()

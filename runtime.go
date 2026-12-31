@@ -1,43 +1,21 @@
 package qjs
 
 import (
-	"context"
 	_ "embed"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 
-	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
-	wsp1 "github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
 //go:embed qjs.wasm
 var wasmBytes []byte
 
-// The compiled QuickJS modules and their machine code are shared by all runtimes
-// with the same key. They live as long as the process.
-var (
-	compilationMutex  sync.Mutex
-	compilationCaches = map[string]wazero.CompilationCache{}
-	compiledModules   = map[compiledModuleKey]wazero.CompiledModule{}
-
-	// compilePerRuntime is set when wazero can not instantiate a shared module.
-	compilePerRuntime atomic.Bool
-)
-
-// compiledModuleKey identifies a shared module.
-type compiledModuleKey struct {
-	cacheDir           string
-	bytesHash          uint64
-	closeOnContextDone bool
-}
-
 // Runtime wraps a QuickJS WebAssembly runtime with memory management.
 type Runtime struct {
-	wrt      wazero.Runtime
-	module   api.Module
+	instance *instance
 	malloc   api.Function
 	free     api.Function
 	mem      *Mem
@@ -46,8 +24,12 @@ type Runtime struct {
 	context  *Context
 	registry *ProxyRegistry
 
-	// cache is only set when the runtime does not use a shared cache.
-	cache wazero.CompilationCache
+	// host is only set when no other runtime uses it.
+	host *host
+	// snapshot is set when the runtime was created from it.
+	snapshot *Snapshot
+	// proxy calls the Go functions of the runtime.
+	proxy JsFunctionProxy
 
 	// deadlinePtr is the address of the execution deadline in WASM memory.
 	// It is 0 when there is no execution time limit.
@@ -66,154 +48,100 @@ type Runtime struct {
 	failure atomic.Pointer[error]
 }
 
-func newCompilationCache(cacheDir string) (wazero.CompilationCache, error) {
-	if cacheDir == "" {
-		return wazero.NewCompilationCache(), nil
+// newRuntime creates a runtime that has no instance yet. If registryID is 0, the
+// context gets a new ID.
+func newRuntime(option Option, registryID uint64) *Runtime {
+	registry := NewProxyRegistry()
+	r := &Runtime{
+		option:   option,
+		context:  &Context{Context: option.Context},
+		registry: registry,
+		gate:     newGate(),
+		proxy:    createFuncProxyWithRegistry(registry),
+	}
+	r.context.runtime = r
+	registry.context = r.context
+
+	if registryID == 0 {
+		registryID = registry.Register(r.context)
 	}
 
-	cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
-	}
+	r.context.registryID = registryID
 
-	return cache, nil
-}
-
-func newRuntimeConfig(option Option, cache wazero.CompilationCache) wazero.RuntimeConfig {
-	return wazero.
-		NewRuntimeConfig().
-		WithCompilationCache(cache).
-		WithCloseOnContextDone(option.CloseOnContextDone)
-}
-
-func compileModule(ctx context.Context, wrt wazero.Runtime, qjsBytes []byte) (wazero.CompiledModule, error) {
-	compiled, err := wrt.CompileModule(ctx, qjsBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
-	}
-
-	return compiled, nil
-}
-
-// sharedModule returns the compiled QuickJS module and the cache with its machine
-// code. The module is compiled when it is needed for the first time.
-func sharedModule(option Option, qjsBytes []byte) (wazero.CompiledModule, wazero.CompilationCache, error) {
-	key := compiledModuleKey{
-		cacheDir:           option.CacheDir,
-		bytesHash:          hashBytes(qjsBytes),
-		closeOnContextDone: option.CloseOnContextDone,
-	}
-
-	// Runtimes that start at the same time must not all compile the module.
-	compilationMutex.Lock()
-	defer compilationMutex.Unlock()
-
-	cache, ok := compilationCaches[key.cacheDir]
-	if !ok {
-		var err error
-		if cache, err = newCompilationCache(key.cacheDir); err != nil {
-			return nil, nil, err
-		}
-
-		compilationCaches[key.cacheDir] = cache
-	}
-
-	if compiled, ok := compiledModules[key]; ok {
-		return compiled, cache, nil
-	}
-
-	// This runtime owns the shared module, so it is not closed.
-	wrt := wazero.NewRuntimeWithConfig(option.Context, newRuntimeConfig(option, cache))
-
-	compiled, err := compileModule(option.Context, wrt, qjsBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	compiledModules[key] = compiled
-
-	return compiled, cache, nil
+	return r
 }
 
 // New creates a QuickJS runtime with optional configuration.
-func New(options ...Option) (_ *Runtime, err error) {
-	var runtime *Runtime
-
-	defer func() {
-		if rerr := AnyToError(recover()); rerr != nil {
-			err = fmt.Errorf("failed to create QJS runtime: %w", rerr)
-		}
-
-		if err != nil && runtime != nil {
-			runtime.closeWazero()
-		}
-	}()
-
-	proxyRegistry := NewProxyRegistry()
-
-	option, err := getRuntimeOption(proxyRegistry, options...)
+func New(options ...Option) (r *Runtime, err error) {
+	option, err := getRuntimeOption(options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get runtime options: %w", err)
 	}
 
-	runtime = &Runtime{
-		option:   option,
-		context:  &Context{Context: option.Context},
-		registry: proxyRegistry,
-		gate:     newGate(),
-	}
-	runtime.context.runtime = runtime
-	runtime.context.registryID = proxyRegistry.Register(runtime.context)
-	proxyRegistry.context = runtime.context
-
-	qjsBytes := wasmBytes
-	if len(option.QuickJSWasmBytes) > 0 {
-		qjsBytes = option.QuickJSWasmBytes
+	h, private, err := hostFor(option)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create QJS runtime: %w", err)
 	}
 
-	var (
-		compiled wazero.CompiledModule
-		cache    wazero.CompilationCache
-	)
-
-	if option.DisableBuildCache {
-		cache, err = newCompilationCache(option.CacheDir)
-		runtime.cache = cache
+	if base := h.baseSnapshot(option, private); base != nil {
+		r, err = base.newRuntime(option, 0)
 	} else {
-		compiled, cache, err = sharedModule(option, qjsBytes)
+		r, err = h.newRuntime(option)
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
+		if private {
+			h.close()
+		}
+
+		return nil, fmt.Errorf("failed to create QJS runtime: %w", err)
 	}
 
-	runtime.wrt = wazero.NewRuntimeWithConfig(option.Context, newRuntimeConfig(option, cache))
-
-	if _, err := wsp1.Instantiate(option.Context, runtime.wrt); err != nil {
-		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
+	if private {
+		r.host = h
 	}
 
-	if _, err := runtime.wrt.NewHostModuleBuilder("env").
-		NewFunctionBuilder().
-		WithFunc(option.ProxyFunction).
-		Export("jsFunctionProxy").
-		NewFunctionBuilder().
-		WithFunc(runtime.hostWait).
-		Export("jsWait").
-		NewFunctionBuilder().
-		WithFunc(func(_ context.Context, id uint64) { proxyRegistry.Unregister(id) }).
-		Export("jsReleaseGoValue").
-		Instantiate(option.Context); err != nil {
-		return nil, fmt.Errorf("failed to setup host module: %w", err)
+	if option.ModuleLoader == nil {
+		return r, nil
 	}
 
-	if err := runtime.instantiate(compiled, qjsBytes); err != nil {
+	// There can be too little memory for the module loader.
+	defer func() {
+		if failure := AnyToError(recover()); failure != nil {
+			r.Close()
+
+			r, err = nil, fmt.Errorf("failed to create QJS runtime: %w", failure)
+		}
+	}()
+
+	r.context.setModuleLoader(option.ModuleLoader)
+
+	return r, nil
+}
+
+// newRuntime creates a runtime without a snapshot.
+func (h *host) newRuntime(option Option) (_ *Runtime, err error) {
+	r := newRuntime(option, 0)
+	if err := h.instantiate(r, 0); err != nil {
 		return nil, err
 	}
 
-	runtime.initializeRuntime()
+	defer r.closeAfterFailure(&err)
 
-	return runtime, nil
+	r.useInstance()
+	r.setState(
+		r.call(
+			"New_QJS",
+			uint64(option.MemoryLimit),
+			uint64(option.MaxStackSize),
+			uint64(option.MaxExecutionTime),
+			uint64(option.GCThreshold),
+		),
+		0,
+		0,
+	)
+
+	return r, nil
 }
 
 func (r *Runtime) Raw() uint64 {
@@ -269,19 +197,28 @@ func (r *Runtime) Close() {
 			// The runtime is closed anyway.
 			defer func() { _ = recover() }()
 
+			// Freeing each value takes time and is not needed, because the memory is
+			// released as a whole. Only the output of scripts must be written.
+			if r.instance.module.ExportedFunction("QJS_EndCopy") != nil {
+				r.exec("QJS_EndCopy")
+				r.failure.CompareAndSwap(nil, &errClosedRuntime)
+
+				return
+			}
+
 			r.freeHeld()
 		}()
 	}
 
-	r.closeWazero()
-	r.registry.Clear()
-	r.unreachable.take()
+	if r.instance != nil {
+		r.instance.close()
+	}
 
-	r.context = nil
-	r.functions = nil
-	r.malloc = nil
-	r.free = nil
-	r.mem = nil
+	if r.host != nil {
+		r.host.close()
+	}
+
+	r.release()
 }
 
 // Load executes a JavaScript file in the runtime's context.
@@ -372,90 +309,59 @@ func (r *Runtime) NewStringHandle(v string) *Handle {
 	return NewHandle(r, r.copyHeld(v))
 }
 
-// closeWazero closes the wazero runtime. It owns the QuickJS module and the host
-// modules. wazero caches host modules under a pointer-derived ID, so they stay in
-// the shared compilation cache until their runtime is closed.
-func (r *Runtime) closeWazero() {
-	ctx := context.WithoutCancel(r.option.Context)
-
-	if r.wrt != nil {
-		_ = r.wrt.Close(ctx)
-		r.wrt = nil
-		r.module = nil
+// closeAfterFailure closes the instance of a runtime that could not be created. It must
+// be deferred.
+func (r *Runtime) closeAfterFailure(err *error) {
+	if failure := AnyToError(recover()); failure != nil {
+		*err = failure
 	}
 
-	if r.cache != nil {
-		_ = r.cache.Close(ctx)
-		r.cache = nil
+	if *err != nil {
+		r.instance.close()
 	}
 }
 
-// instantiate creates the QuickJS module instance.
-//
-// A compiled module holds function type IDs of the wazero runtime that compiled
-// it. wazero v1.12.0 compares them with the IDs of the instantiating runtime and
-// rejects the shared module. The module is then compiled again, which is slower
-// but still uses the cached machine code.
-func (r *Runtime) instantiate(shared wazero.CompiledModule, qjsBytes []byte) (err error) {
-	r.gate.enter()
-	defer r.gate.leave()
-
-	ctx := r.option.Context
-
-	config, err := r.option.moduleConfig(r.gate.sleep)
-	if err != nil {
-		return err
-	}
-
-	if shared != nil && !compilePerRuntime.Load() {
-		if r.module, err = r.wrt.InstantiateModule(ctx, shared, config); err == nil {
-			return nil
-		}
-	}
-
-	compiled, err := compileModule(ctx, r.wrt, qjsBytes)
-	if err != nil {
-		return fmt.Errorf("failed to create global compiled module: %w", err)
-	}
-
-	if r.module, err = r.wrt.InstantiateModule(ctx, compiled, config); err != nil {
-		return fmt.Errorf("failed to instantiate module: %w", err)
-	}
-
-	if shared != nil {
-		compilePerRuntime.Store(true)
-	}
-
-	return nil
+// useInstance prepares calls of the functions of the instance.
+func (r *Runtime) useInstance() {
+	r.malloc = r.instance.module.ExportedFunction("malloc")
+	r.free = r.instance.module.ExportedFunction("free")
+	r.mem = &Mem{mem: r.instance.module.Memory(), gate: r.gate}
 }
 
-// initializeRuntime sets up the runtime components after module instantiation.
-func (r *Runtime) initializeRuntime() {
-	r.malloc = r.module.ExportedFunction("malloc")
-	r.free = r.module.ExportedFunction("free")
-	r.mem = &Mem{mem: r.module.Memory(), gate: r.gate}
-	r.handle = r.Call(
-		"New_QJS",
-		uint64(r.option.MemoryLimit),
-		uint64(r.option.MaxStackSize),
-		uint64(r.option.MaxExecutionTime),
-		uint64(r.option.GCThreshold),
-	)
-
-	if r.handle.raw == 0 {
+// setState sets the addresses of the QuickJS runtime and its context, and the global
+// object. The last two are read from the runtime if they are 0.
+func (r *Runtime) setState(handle, context, global uint64) {
+	if handle == 0 {
 		panic(errNotInitialized)
 	}
 
-	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
-	r.context.global = r.context.Call("JS_GetGlobalObject", r.context.Raw())
+	r.handle = NewHandle(r, handle)
+
+	if context == 0 {
+		context = r.call("QJS_GetContext", handle)
+		global = r.call("JS_GetGlobalObject", context)
+	}
+
+	r.context.handle = NewHandle(r, context)
+	r.context.global = r.context.NewValue(NewHandle(r, global))
 
 	if r.option.MaxExecutionTime > 0 {
 		r.deadlinePtr = uint32(r.call("QJS_ExecDeadline"))
 	}
+}
 
-	if r.option.ModuleLoader != nil {
-		r.context.setModuleLoader(r.option.ModuleLoader)
-	}
+// release drops the references to the instance and to Go values.
+func (r *Runtime) release() {
+	r.registry.Clear()
+	r.unreachable.take()
+
+	r.context = nil
+	r.instance = nil
+	r.host = nil
+	r.functions = nil
+	r.malloc = nil
+	r.free = nil
+	r.mem = nil
 }
 
 // fail marks the runtime as unusable and returns the error for the failed call.
@@ -497,6 +403,8 @@ type Pool struct {
 	option     Option
 	setupFuncs []func(*Runtime) error
 	mu         sync.Mutex
+	// snapshot is not nil if the runtimes are recycled after each use.
+	snapshot *Snapshot
 }
 
 // NewPool creates a new runtime pool with the specified size and configuration.
@@ -525,9 +433,14 @@ func (p *Pool) Get() (*Runtime, error) {
 	// Try to get from pool first
 	select {
 	case rt := <-p.pools:
-		return p.prepareRuntimeForUse(rt), nil
+		return p.prepareRuntimeForUse(rt)
 	// Pool is empty, need to create new runtime
 	default:
+	}
+
+	// Copies are created quickly, and can be created at the same time.
+	if p.snapshot != nil {
+		return p.createNewRuntime()
 	}
 
 	// Double-check with lock to avoid race conditions
@@ -536,7 +449,7 @@ func (p *Pool) Get() (*Runtime, error) {
 
 	select {
 	case rt := <-p.pools:
-		return p.prepareRuntimeForUse(rt), nil
+		return p.prepareRuntimeForUse(rt)
 	default:
 		return p.createNewRuntime()
 	}
@@ -549,10 +462,17 @@ func (p *Pool) Put(rt *Runtime) {
 		return
 	}
 
-	if !rt.IsUsable() {
+	if !rt.IsUsable() || len(p.pools) == cap(p.pools) {
 		rt.Close()
 
 		return
+	}
+
+	if p.snapshot != nil {
+		var err error
+		if rt, err = p.snapshot.Recycle(rt); err != nil {
+			return
+		}
 	}
 
 	// Update stack top before returning to pool
@@ -568,22 +488,41 @@ func (p *Pool) Put(rt *Runtime) {
 }
 
 // prepareRuntimeForUse prepares a pooled runtime for use.
-func (p *Pool) prepareRuntimeForUse(rt *Runtime) *Runtime {
+func (p *Pool) prepareRuntimeForUse(rt *Runtime) (*Runtime, error) {
 	if rt.IsUsable() {
 		rt.Call("QJS_UpdateStackTop", rt.handle.raw)
 	}
 
-	return rt
+	// A recycled runtime does not have the changes of the setup functions.
+	if p.snapshot != nil {
+		return p.setup(rt)
+	}
+
+	return rt, nil
 }
 
 // createNewRuntime creates a new runtime with setup functions applied.
 func (p *Pool) createNewRuntime() (*Runtime, error) {
-	rt, err := New(p.option)
+	var (
+		rt  *Runtime
+		err error
+	)
+
+	if p.snapshot != nil {
+		rt, err = p.snapshot.New()
+	} else {
+		rt, err = New(p.option)
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to create new runtime: %w", err)
 	}
 
-	// Apply setup functions
+	return p.setup(rt)
+}
+
+// setup applies the setup functions. It closes the runtime when one of them fails.
+func (p *Pool) setup(rt *Runtime) (*Runtime, error) {
 	for i, setupFunc := range p.setupFuncs {
 		err := setupFunc(rt)
 		if err != nil {

@@ -291,7 +291,7 @@ func (o Option) canLoadFiles() bool {
 	return o.CWD != "" || o.FS != nil || o.ModuleConfig != nil
 }
 
-func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option, err error) {
+func getRuntimeOption(options ...Option) (option Option, err error) {
 	if len(options) == 0 {
 		option = Option{}
 	} else {
@@ -311,10 +311,6 @@ func getRuntimeOption(registry *ProxyRegistry, options ...Option) (option Option
 
 	if option.Context == nil {
 		option.Context = context.Background()
-	}
-
-	if option.ProxyFunction == nil {
-		option.ProxyFunction = createFuncProxyWithRegistry(registry)
 	}
 
 	if option.Stdout == nil {

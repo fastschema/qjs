@@ -64,7 +64,7 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 			results = rval.Call(goArgs)
 		}
 
-		return GoFuncResultToJs(c, results)
+		return GoFuncResultToJs(this.context, results)
 	}
 
 	return c.newFunction(&goFunction{call: call, value: v}, 0), nil
