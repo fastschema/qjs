@@ -783,6 +783,76 @@ uint64_t *QJS_GetOwnEnumerableNames(JSContext *ctx, JSValue v)
     return get_own_properties(ctx, v, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY);
 }
 
+/* The forEach functions of QuickJS. */
+static JSValue map_for_each = JS_UNDEFINED;
+static JSValue set_for_each = JS_UNDEFINED;
+
+static JSValue get_for_each(JSContext *ctx, const char *class_name)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, global, class_name);
+    JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+    JSValue func = JS_GetPropertyStr(ctx, proto, "forEach");
+    JS_FreeValue(ctx, proto);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, global);
+    return func;
+}
+
+int qjs_init_collections(JSContext *ctx)
+{
+    map_for_each = get_for_each(ctx, "Map");
+    set_for_each = get_for_each(ctx, "Set");
+    return JS_IsFunction(ctx, map_for_each) && JS_IsFunction(ctx, set_for_each) ? 0 : -1;
+}
+
+void qjs_free_collections(JSContext *ctx)
+{
+    JS_FreeValue(ctx, map_for_each);
+    JS_FreeValue(ctx, set_for_each);
+    map_for_each = JS_UNDEFINED;
+    set_for_each = JS_UNDEFINED;
+}
+
+/* The number of values that collect_entry has added to its array. */
+static uint32_t collected;
+
+/* forEach calls this with the value, the key and the collection. */
+static JSValue collect_entry(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int is_map, JSValueConst *data)
+{
+    if (is_map && JS_DefinePropertyValueUint32(ctx, data[0], collected++, JS_DupValue(ctx, argv[1]), JS_PROP_C_W_E) < 0)
+        return JS_EXCEPTION;
+    if (JS_DefinePropertyValueUint32(ctx, data[0], collected++, JS_DupValue(ctx, argv[0]), JS_PROP_C_W_E) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+/* Returns an array with the values of a Set, or with the keys and values of a Map in
+ * turn. */
+JSValue QJS_GetEntries(JSContext *ctx, JSValue obj)
+{
+    bool is_map = JS_IsMap(obj);
+    JSValue entries = JS_NewArray(ctx);
+    if (JS_IsException(entries))
+        return entries;
+
+    collected = 0;
+    JSValue result = JS_EXCEPTION;
+    JSValue callback = JS_NewCFunctionData(ctx, collect_entry, 2, is_map, 1, &entries);
+    if (!JS_IsException(callback))
+        result = JS_Call(ctx, is_map ? map_for_each : set_for_each, obj, 1, &callback);
+    JS_FreeValue(ctx, callback);
+
+    if (JS_IsException(result))
+    {
+        JS_FreeValue(ctx, entries);
+        return JS_EXCEPTION;
+    }
+
+    JS_FreeValue(ctx, result);
+    return entries;
+}
+
 JSValue QJS_ParseJSON(JSContext *ctx, const char *buf, size_t len)
 {
     JSValue obj = JS_ParseJSON(ctx, buf, len, "<parse_json>");

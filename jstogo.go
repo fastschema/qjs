@@ -326,9 +326,10 @@ func jsSetToGoWithContext[T any](
 		return v, err
 	}
 
-	setVal := input.ToSet()
-
-	arrayVal := setVal.ToArray()
+	arrayVal, err := input.entries()
+	if err != nil {
+		return v, err
+	}
 	defer arrayVal.Free()
 
 	return jsArrayToGoWithContext(tracker, arrayVal.Value, samples...)
