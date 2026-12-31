@@ -258,6 +258,7 @@ func (c *Context) NewError(e error) *Value {
 	return c.orUndefined(func() *Value {
 		errVal := c.Call("JS_NewError", c.Raw())
 		errVal.SetPropertyStr("message", c.NewString(e.Error()))
+		c.Call("QJS_AttachGoValue", c.Raw(), errVal.Raw(), c.runtime.registry.Register(e))
 
 		return errVal
 	})

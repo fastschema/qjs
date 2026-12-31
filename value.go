@@ -316,20 +316,27 @@ func (v *Value) ToByteArray() []byte {
 }
 
 // Exception returns the value as an error, with the stack if it has one.
+//
+// If the JavaScript error was created from a Go error, errors.Is and errors.As find
+// that error.
 func (v *Value) Exception() error {
-	cause := v.String()
+	message := v.String()
 
-	stack, err := v.getProperty("stack")
-	if err != nil {
-		return errors.New(cause)
-	}
-	defer stack.Free()
+	if stack, err := v.getProperty("stack"); err == nil {
+		defer stack.Free()
 
-	if !stack.IsString() {
-		return errors.New(cause)
+		if stack.IsString() {
+			message += "\n" + stack.String()
+		}
 	}
 
-	return errors.New(cause + "\n" + stack.String())
+	if entry, _ := v.goValue(); entry != nil {
+		if cause, ok := entry.(error); ok {
+			return &jsError{message: message, cause: cause}
+		}
+	}
+
+	return errors.New(message)
 }
 
 func (v *Value) IsNumber() bool {
