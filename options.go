@@ -2,6 +2,7 @@ package qjs
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"io/fs"
@@ -264,6 +265,7 @@ func (o Option) moduleConfig(sleep sys.Nanosleep) (wazero.ModuleConfig, error) {
 		WithStartFunctions(o.StartFunctionName).
 		WithSysWalltime().
 		WithSysNanotime().
+		WithRandSource(rand.Reader).
 		WithNanosleep(sleep).
 		WithStdout(o.Stdout).
 		WithStderr(o.Stderr)

@@ -44,6 +44,9 @@ var errGoexit = errors.New("the goroutine has exited")
 
 var errNilModuleConfig = errors.New("Option.ModuleConfig returned nil")
 
+// errNotInitialized happens when there is too little memory or no source of random numbers.
+var errNotInitialized = errors.New("QuickJS could not be initialized")
+
 // jsError is a JavaScript error that was created from a Go error.
 type jsError struct {
 	message string

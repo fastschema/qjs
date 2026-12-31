@@ -3,8 +3,10 @@ package qjs_test
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/fastschema/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tetratelabs/wazero"
 )
 
 func testConcurrentRuntimeExecution(t *testing.T, threadID int) {
@@ -632,4 +635,29 @@ func TestPoolCallGoFuncFromJs(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestRandomNumbers(t *testing.T) {
+	random := func(option qjs.Option) float64 {
+		rt := must(qjs.New(option))
+		defer rt.Close()
+
+		value := must(rt.Eval("test.js", qjs.Code("Math.random()")))
+		defer value.Free()
+
+		return value.Float64()
+	}
+
+	assert.NotEqual(t, random(qjs.Option{}), random(qjs.Option{}))
+
+	// The numbers can be repeated with an own source.
+	fixed := qjs.Option{ModuleConfig: func(config wazero.ModuleConfig) wazero.ModuleConfig {
+		return config.WithRandSource(rand.New(rand.NewSource(1)))
+	}}
+	assert.Equal(t, random(fixed), random(fixed))
+
+	_, err := qjs.New(qjs.Option{ModuleConfig: func(config wazero.ModuleConfig) wazero.ModuleConfig {
+		return config.WithRandSource(strings.NewReader(""))
+	}})
+	require.ErrorContains(t, err, "QuickJS could not be initialized")
 }

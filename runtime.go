@@ -442,6 +442,10 @@ func (r *Runtime) initializeRuntime() {
 		uint64(r.option.GCThreshold),
 	)
 
+	if r.handle.raw == 0 {
+		panic(errNotInitialized)
+	}
+
 	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
 	r.context.global = r.context.Call("JS_GetGlobalObject", r.context.Raw())
 
