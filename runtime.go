@@ -320,8 +320,15 @@ func (r *Runtime) closeAfterFailure(err *error) {
 
 // useInstance prepares calls of the functions of the instance.
 func (r *Runtime) useInstance() {
-	r.malloc = r.instance.module.ExportedFunction("malloc")
-	r.free = r.instance.module.ExportedFunction("free")
+	inst := r.instance
+	if inst.malloc == nil {
+		inst.malloc = inst.module.ExportedFunction("malloc")
+		inst.free = inst.module.ExportedFunction("free")
+	}
+
+	r.malloc = inst.malloc
+	r.free = inst.free
+	r.functions = inst.functions
 	r.mem = &Mem{mem: r.instance.module.Memory(), gate: r.gate}
 }
 

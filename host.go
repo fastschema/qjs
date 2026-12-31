@@ -47,6 +47,12 @@ type instance struct {
 	host    *host
 	module  api.Module
 	runtime atomic.Pointer[Runtime]
+
+	// The functions of the last runtime. wazero allocates a stack for each of them, so
+	// the next runtime uses them again.
+	malloc    api.Function
+	free      api.Function
+	functions []map[string]api.Function
 }
 
 var embeddedHash = sync.OnceValue(func() uint64 { return hashBytes(wasmBytes) })
