@@ -1,6 +1,14 @@
-.PHONY: build build-debug clean
+.PHONY: build build-debug patch clean
 
-build:
+# Fixes that the pinned version of QuickJS does not have yet. A patch that is
+# already applied is skipped.
+patch:
+	@for p in $(CURDIR)/qjswasm/patches/*.patch; do \
+		git -C qjswasm/quickjs apply --reverse --check $$p 2>/dev/null || \
+		git -C qjswasm/quickjs apply $$p || exit 1; \
+	done
+
+build: patch
 		@echo "Configuring and building qjs..."
 		cd qjswasm/quickjs && \
 		rm -rf build && \
@@ -16,7 +24,7 @@ build:
 
 		wasm-opt -O3 qjs.wasm -o qjs.wasm
 
-build-debug:
+build-debug: patch
 		@echo "Configuring and building qjs with runtime address debug..."
 		cd qjswasm/quickjs && \
 		rm -rf build && \
