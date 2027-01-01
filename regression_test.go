@@ -288,3 +288,20 @@ func TestProxyRegistryIDs(t *testing.T) {
 	assert.NotEqual(t, first+1, second)
 	assert.LessOrEqual(t, max(first, second), uint64(1<<53-1))
 }
+
+// Each iteration of for (let ...) has its own variables, also after continue.
+func TestContinueKeepsIterationsApart(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+	scripts := map[string]string{
+		"for (let k = 0; k < 4; k++) { fs.push(() => k); if (k === 2) continue }":                         "0,1,2,3",
+		"for (let k = 0; k < 4;) { k++; fs.push(() => k); continue }":                                     "1,2,3,4",
+		"for (let k = 0; ; k++) { if (k === 3) break; fs.push(() => k); continue }":                       "0,1,2",
+		"a: for (let k = 0; k < 3; k++) { for (const z of [1, 2]) { fs.push(() => k + z); continue a } }": "1,2,3",
+		"for (let k = 0; k < 3; k++) { try { fs.push(() => k); continue } finally { k += 0 } }":           "0,1,2",
+		"for (let k = 0; k < 3; k++) { switch (k) { default: fs.push(() => k); continue } }":              "0,1,2",
+	}
+
+	for script, want := range scripts {
+		assert.Equal(t, want, evalText(t, rt, "{ const fs = []; "+script+" fs.map(f => f()).join() }"), script)
+	}
+}
