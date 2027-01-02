@@ -10,7 +10,7 @@ import (
 )
 
 // Each New instantiates host modules into the shared compilation cache under a
-// pointer-derived ID; they are only released when the wazero runtime closes.
+// pointer-derived ID; they are only released when the runtime closes.
 func TestRuntimeCloseReleasesHostModules(t *testing.T) {
 	heap := func() uint64 {
 		runtime.GC()

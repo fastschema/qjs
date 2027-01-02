@@ -2,15 +2,13 @@ package qjs
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/tetratelabs/wazero"
-	"github.com/tetratelabs/wazero/sys"
+	"sync/atomic"
+	"unsafe"
 )
 
 const (
@@ -58,19 +56,10 @@ type Option struct {
 	// "lib/a.js" is "lib/b.js". A name that ends with ".json" must return JSON. When
 	// the error is fs.ErrNotExist, the module is loaded from CWD or FS.
 	ModuleLoader func(name string) (string, error)
-	// ModuleConfig changes the configuration of the WASM module, for example to set the
-	// clock, the source of random numbers or environment variables. It receives the
-	// configuration that qjs has prepared and returns the one to use. Other goroutines
-	// can not use the runtime while a script sleeps if it replaces the nanosleep function.
-	// MaxExecutionTime is measured with the nanotime function.
-	ModuleConfig      func(config wazero.ModuleConfig) wazero.ModuleConfig
-	StartFunctionName string
-	Context           context.Context
-	// Enabling this option significantly increases evaluation time
-	// because every operation must check the done context, which introduces additional overhead.
+	Context      context.Context
+	// CloseOnContextDone stops scripts when the context is done. The runtime can only be closed
+	// after that.
 	CloseOnContextDone bool
-	DisableBuildCache  bool
-	CacheDir           string
 	MemoryLimit        int
 	// MaxStackSize is the stack size in bytes that JavaScript can use before a
 	// RangeError is thrown. The default is also the maximum, 1 MiB.
@@ -80,14 +69,14 @@ type Option struct {
 	// spent in Go functions counts, but these functions are not interrupted.
 	MaxExecutionTime int
 	GCThreshold      int
-	QuickJSWasmBytes []byte
-	// ProxyFunction replaces the function that calls the Go functions of scripts, so
-	// SetFunc, SetAsyncFunc and ModuleLoader do not work with it.
-	//
-	// Deprecated: Do not set this option. It will be removed.
-	ProxyFunction any
-	Stdout        io.Writer
-	Stderr        io.Writer
+	// DisableJIT switches off the just-in-time compiler, which translates functions and loops that
+	// run often to machine code. It only exists for amd64 and for Linux on arm64. Scripts have the
+	// same results without it. It needs memory that is not part of MemoryLimit, at most 112 MiB, and
+	// that can be written and executed. If the system does not allow such memory, scripts run
+	// without the compiler.
+	DisableJIT bool
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 // EvalOption configures JavaScript evaluation behavior in QuickJS context.
@@ -99,6 +88,8 @@ type EvalOption struct {
 	bytecode    []byte
 	bytecodeLen int
 	flags       uint64
+	// shared is the code in the cache, and unshared is code that the cache should get.
+	shared, unshared *sharedCode
 
 	// QuickJS value handles for memory management
 	fileValue     *Value
@@ -222,39 +213,49 @@ func FlagBacktraceBarrier() EvalOptionFunc {
 	}
 }
 
-// Handle creates QuickJS evaluation option handle for WASM function calls.
+// Handle creates QuickJS evaluation option handle for calls of C functions.
 func (o *EvalOption) Handle() (handle uint64) {
-	codeHandle := uint64(0)
-	byteCodeHandle := uint64(0)
+	codeHandle, byteCodeHandle, sharedID, wantBytecode := uint64(0), uint64(0), uint64(0), uint64(0)
+	bytecodeSize := o.bytecodeLen
 	o.fileValue = o.c.NewStringHandle(o.file)
 
-	if o.hasCode {
+	if o.hasCode && o.shared == nil {
 		o.codeValue = o.c.NewStringHandle(o.code)
 		codeHandle = o.codeValue.Raw()
 	}
 
-	if o.bytecode != nil {
+	switch {
+	case o.shared != nil:
+		// The registry keeps the bytecode in memory until QuickJS releases the ID.
+		sharedID = o.c.runtime.registry.Register(o.shared)
+		byteCodeHandle = uint64(uintptr(unsafe.Pointer(&o.shared.bytecode[0])))
+		bytecodeSize = len(o.shared.bytecode)
+	case o.bytecode != nil:
 		o.byteCodeValue = o.c.NewBytes(o.bytecode)
 		byteCodeHandle = o.byteCodeValue.Raw()
+	case o.unshared != nil:
+		wantBytecode = 1
 	}
 
-	// Create QuickJS option struct via WASM call
+	// Create QuickJS option struct with a C function
 	o.optionHandle = o.c.runtime.Call(
 		"QJS_CreateEvalOption",
 		codeHandle,
 		uint64(len(o.code)),
 		byteCodeHandle,
-		uint64(o.bytecodeLen),
+		uint64(bytecodeSize),
 		o.fileValue.Raw(),
 		o.flags,
+		sharedID,
+		wantBytecode,
 	)
 
 	return o.optionHandle.Raw()
 }
 
-// Free releases the WASM memory that Handle allocated.
+// Free releases the memory that Handle allocated.
 func (o *EvalOption) Free() {
-	o.optionHandle.Free()
+	o.freeHandle()
 
 	for _, value := range []*Value{o.fileValue, o.codeValue, o.byteCodeValue} {
 		if value != nil {
@@ -263,36 +264,19 @@ func (o *EvalOption) Free() {
 	}
 }
 
-// moduleConfig returns the wazero configuration for the QuickJS module.
-func (o Option) moduleConfig(sleep sys.Nanosleep) (wazero.ModuleConfig, error) {
-	config := wazero.NewModuleConfig().
-		WithStartFunctions(o.StartFunctionName).
-		WithSysWalltime().
-		WithSysNanotime().
-		WithRandSource(rand.Reader).
-		WithNanosleep(sleep).
-		WithStdout(o.Stdout).
-		WithStderr(o.Stderr)
-
-	switch {
-	case o.FS != nil:
-		config = config.WithFSConfig(wazero.NewFSConfig().WithFSMount(o.FS, "/"))
-	case o.CWD != "":
-		config = config.WithFSConfig(withLocalFS(o.CWD))
+func (o *EvalOption) freeHandle() {
+	r := o.c.runtime
+	if o.optionHandle == nil || !atomic.CompareAndSwapInt32(&o.optionHandle.freed, 0, 1) || !r.tryBegin() {
+		return
 	}
+	defer r.end()
 
-	if o.ModuleConfig != nil {
-		if config = o.ModuleConfig(config); config == nil {
-			return nil, errNilModuleConfig
-		}
-	}
-
-	return config, nil
+	r.exec("QJS_FreeEvalOption", o.c.Raw(), o.optionHandle.raw)
 }
 
 // canLoadFiles returns false if it is certain that there are no files.
 func (o Option) canLoadFiles() bool {
-	return o.CWD != "" || o.FS != nil || o.ModuleConfig != nil
+	return o.CWD != "" || o.FS != nil
 }
 
 func getRuntimeOption(options ...Option) (option Option, err error) {

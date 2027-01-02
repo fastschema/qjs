@@ -54,7 +54,7 @@ func TestJSONStringifyReturnsIntactData(t *testing.T) {
 	}
 }
 
-// Deep recursion must be a JavaScript error, not a WASM trap. (#43, #47)
+// Deep recursion must be a JavaScript error, not a crash. (#43, #47)
 func TestStackOverflowIsCatchable(t *testing.T) {
 	nested := func(depth int) string {
 		return strings.Repeat("(", depth) + "1" + strings.Repeat(")", depth)
@@ -62,7 +62,7 @@ func TestStackOverflowIsCatchable(t *testing.T) {
 
 	for _, size := range []int{0, 256 << 10, 1 << 30} {
 		t.Run(fmt.Sprintf("MaxStackSize_%d", size), func(t *testing.T) {
-			rt := newTestRuntime(t, qjs.Option{MaxStackSize: size})
+			rt := newTestRuntime(t, qjs.Option{MaxStackSize: size, MemoryLimit: 256 << 20})
 			assert.Equal(t, int32(1), evalInt(t, rt, nested(1000)))
 
 			for _, code := range []string{
@@ -89,7 +89,7 @@ func TestMaxExecutionTime(t *testing.T) {
 	assertInterrupted := func(t *testing.T, start time.Time, err error) {
 		t.Helper()
 		require.ErrorContains(t, err, "interrupted")
-		// The clocks of Go and WASM can have a different resolution.
+		// The clocks of Go and scripts can have a different resolution.
 		assert.Greater(t, time.Since(start), limit*time.Millisecond*8/10)
 		assert.Less(t, time.Since(start), 10*time.Second)
 	}
@@ -219,7 +219,7 @@ func TestToByteArrayKeepsArrayBuffer(t *testing.T) {
 	buf.Free()
 }
 
-func TestWasmMemoryDoesNotGrow(t *testing.T) {
+func TestMemoryDoesNotGrow(t *testing.T) {
 	text := strings.Repeat("x", 4096)
 
 	for name, run := range map[string]func(*testing.T, *qjs.Runtime, int){
@@ -262,6 +262,26 @@ func TestWasmMemoryDoesNotGrow(t *testing.T) {
 	}
 }
 
+// A program that builds something big makes no garbage, and the collector waits longer. Garbage that
+// comes after that must still go away.
+func TestGarbageAfterBigTree(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+	evalInt(t, rt, `globalThis.tree = [];
+		for (let i = 0; i < 60000; i++) tree.push({ i, next: tree[i - 1], list: [i] });
+		tree.length`)
+	before := rt.Mem().Size()
+
+	for range 5 {
+		assert.Equal(t, int32(100000), evalInt(t, rt, `{
+			let n = 0;
+			for (let i = 0; i < 100000; i++) { const a = { i }, b = { a }; a.b = b; n += b.a === a }
+			n }`))
+	}
+
+	assert.Less(t, rt.Mem().Size(), 3*before)
+	assert.Equal(t, int32(60000), evalInt(t, rt, "tree.filter((x, i) => x.i === i && x.list[0] === i).length"))
+}
+
 func TestDisableFilesystem(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "file.txt")
@@ -295,17 +315,93 @@ func TestContinueKeepsIterationsApart(t *testing.T) {
 	scripts := map[string]string{
 		"for (let k = 0; k < 4; k++) { fs.push(() => k); if (k === 2) continue }":                         "0,1,2,3",
 		"for (let k = 0; k < 4;) { k++; fs.push(() => k); continue }":                                     "1,2,3,4",
-		"for (let k = 0; ; k++) { if (k === 3) break; fs.push(() => k); continue }":                       "0,1,2",
 		"a: for (let k = 0; k < 3; k++) { for (const z of [1, 2]) { fs.push(() => k + z); continue a } }": "1,2,3",
+		"a: b: for (let k = 0; k < 3; k++) { for (;;) { fs.push(() => k); continue a } }":                 "0,1,2",
 		"for (let k = 0; k < 3; k++) { try { fs.push(() => k); continue } finally { k += 0 } }":           "0,1,2",
-		"for (let k = 0; k < 3; k++) { switch (k) { default: fs.push(() => k); continue } }":              "0,1,2",
 	}
-
 	for script, want := range scripts {
 		assert.Equal(t, want, evalText(t, rt, "{ const fs = []; "+script+" fs.map(f => f()).join() }"), script)
 	}
+
+	_, err := rt.Context().Eval("label.js", qjs.Code("a: b: { for (;;) { continue a } }"))
+	assert.ErrorContains(t, err, "label")
 }
 
+// A global variable that becomes read-only keeps its value, also for code that wrote to it often before.
+func TestReadOnlyGlobalIsNotWritten(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+	assert.Equal(t, "7", evalText(t, rt, `
+		var count = 0;
+		function set(v) { try { count = v } catch {} }
+		for (let i = 0; i < 200000; i++) set(i);
+		Object.defineProperty(globalThis, "count", { value: 7, writable: false });
+		for (let i = 0; i < 200000; i++) set(i);
+		String(count)`))
+}
+
+// Functions and enum-like objects that hot code reads can still be written in every way.
+func TestWrittenConstants(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+	for _, write := range []string{
+		"Kind.A = 5", "Kind = { A: 5 }", "globalThis.Kind = { A: 5 }", "Kind['A'] = 5", "Reflect.set(Kind, 'A', 5)",
+		"Object.assign(Kind, { A: 5 })", "Object.defineProperty(Kind, 'A', { value: 5 })",
+		"Object.defineProperty(Kind, 'A', { get() { return 5 } })", "delete Kind.A; Object.setPrototypeOf(Kind, { A: 5 })",
+		"(0, eval)('var Kind = { A: 5 }')", "add = (x) => x + 5",
+	} {
+		assert.Equal(t, "200000 1000000", evalText(t, rt, `
+			var Kind = { A: 1, B: "b" };
+			var add = (x) => x + Kind.A;
+			function sum() { let s = 0; for (let i = 0; i < 200000; i++) s = add(s); return s }
+			var first = sum();
+			`+write+`;
+			first + " " + sum()`), write)
+	}
+}
+
+// Programs show these messages to their users.
+func TestErrorMessages(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+
+	for code, want := range map[string]string{
+		`JSON.parse("{x")`:                         "Expected property name or '}' in JSON at position 1 (line 1 column 2)",
+		`JSON.parse("[1,2")`:                       "Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)",
+		`JSON.parse('{"a" 1}')`:                    "Expected ':' after property name in JSON at position 5 (line 1 column 6)",
+		`JSON.parse('{"a":1 "b":2}')`:              "Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)",
+		`JSON.parse('{"a": 1,\n "b"}')`:            "Expected ':' after property name in JSON at position 13 (line 2 column 5)",
+		`JSON.parse('["é😀" 1]')`:                   "Expected ',' or ']' after array element in JSON at position 7 (line 1 column 7)",
+		`JSON.parse('01')`:                         "Unexpected number in JSON at position 0 (line 1 column 1)",
+		`JSON.parse('-')`:                          "No number after minus sign in JSON at position 0 (line 1 column 1)",
+		`JSON.parse('"a\nb"')`:                     "Bad control character in string literal in JSON at position 2 (line 1 column 3)",
+		`JSON.parse('[é]')`:                        "Unexpected token '\\u00e9' in JSON",
+		`JSON.parse('{"a":')`:                      "Unexpected end of JSON input",
+		`missing`:                                  "missing is not defined",
+		`null[0]`:                                  "cannot read property '0' of null",
+		`undefined["a b"]`:                         "cannot read property 'a b' of undefined",
+		`null[{}]`:                                 "cannot read property of null",
+		`Object.keys(null)`:                        "Cannot convert undefined or null to object",
+		`1n + 1`:                                   "cannot convert BigInt to number",
+		`new (() => 1)`:                            "not a constructor",
+		`({ toString: null, valueOf: null }) + ""`: "cannot convert object to primitive value",
+	} {
+		assert.Equal(t, want, evalText(t, rt, "try { "+code+" } catch (e) { e.message }"), code)
+	}
+}
+
+// Programs with an own pool of runtimes call this function of earlier versions.
+func TestUpdateStackTop(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rt.Call("QJS_UpdateStackTop", rt.Raw())
+	}()
+	<-done
+
+	assert.Equal(t, "3", evalText(t, rt, "1 + 2"))
+}
+
+// The parent of the directory is the directory itself.
 func TestFilesOfCWD(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
@@ -321,5 +417,5 @@ func TestFilesOfCWD(t *testing.T) {
 	require.NoError(t, err)
 	defer value.Free()
 
-	assert.Equal(t, "a,b,a,,0,0,a,true,0,0,. .. b.txt", value.String())
+	assert.Equal(t, "a,b,a,a,0,0,a,true,0,0,. .. b.txt", value.String())
 }

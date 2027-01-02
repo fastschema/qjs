@@ -16,6 +16,10 @@ import (
 func ToJsValue(c *Context, v any) (value *Value, err error) {
 	defer recoverFailure(&value, &err)
 
+	if simple := c.simpleJsValue(v); simple != nil {
+		return simple, nil
+	}
+
 	jsVal, err := NewTracker[uintptr]().toJsValue(c, v, nil)
 	if err != nil {
 		return nil, fmt.Errorf("[ToJSValue] %w", err)
@@ -32,6 +36,10 @@ func (tracker *Tracker[T]) toJsValue(c *Context, v any, static reflect.Type) (*V
 		return nil, err
 	}
 	defer tracker.leave()
+
+	if value, ok := tracker.packGoValue(c, v, static); ok {
+		return value, nil
+	}
 
 	value, err := tracker.convertGoValue(c, v)
 	if err != nil {
@@ -114,15 +122,14 @@ func (tracker *Tracker[T]) GoMapToJs(
 	rval reflect.Value,
 ) (*Value, error) {
 	return withJSObject(c, func(obj *Value) error {
-		for _, key := range rval.MapKeys() {
-			value := rval.MapIndex(key)
+		keys := rval.MapKeys
+		if c.runtime.needsOrder(rval.Len()) {
+			keys = func() []reflect.Value { return orderedKeys(rval) }
+		}
 
-			var keyStr string
-			if key.Kind() == reflect.String {
-				keyStr = key.String()
-			} else {
-				keyStr = fmt.Sprintf("%v", key.Interface())
-			}
+		for _, key := range keys() {
+			value := rval.MapIndex(key)
+			keyStr := keyText(key)
 
 			jsValue, err := tracker.toJsValue(c, value.Interface(), rval.Type().Elem())
 			if err != nil {
@@ -138,32 +145,47 @@ func (tracker *Tracker[T]) GoMapToJs(
 
 // GoNumberToJs converts Go numeric types to appropriate JS number types.
 func GoNumberToJs[T NumberType](c *Context, i T) *Value {
-	switch v := any(i).(type) {
-	case int32:
-		return c.NewInt32(v)
-	case uint32:
-		return c.NewUint32(v)
-	case int64:
-		return c.NewInt64(v)
-	case float64:
-		return c.NewFloat64(v)
-	case float32:
-		return c.NewFloat64(float64(v))
-	default:
-		// Convert other integer types to int64, floats to float64
-		switch any(i).(type) {
-		case int, int8, int16:
-			return c.NewInt64(int64(i))
-		case uint, uint8, uint16, uint64:
-			if uint64(i) > math.MaxInt64 {
-				return c.NewBigUint64(uint64(i))
-			}
+	return c.newNumber(i)
+}
 
-			return c.NewInt64(int64(i))
-		default:
-			return c.NewFloat64(float64(i))
-		}
+// newNumber is not a part of GoNumberToJs, see TestGenericFunctionsHaveNoJumpTable.
+func (c *Context) newNumber(number any) *Value {
+	var unsigned uint64
+
+	switch number := number.(type) {
+	case int:
+		return c.NewInt64(int64(number))
+	case int8:
+		return c.NewInt64(int64(number))
+	case int16:
+		return c.NewInt64(int64(number))
+	case int32:
+		return c.NewInt32(number)
+	case int64:
+		return c.NewInt64(number)
+	case uint32:
+		return c.NewUint32(number)
+	case float32:
+		return c.NewFloat64(float64(number))
+	case float64:
+		return c.NewFloat64(number)
+	case uintptr:
+		return c.NewFloat64(float64(number))
+	case uint8:
+		unsigned = uint64(number)
+	case uint16:
+		unsigned = uint64(number)
+	case uint:
+		unsigned = uint64(number)
+	case uint64:
+		unsigned = number
 	}
+
+	if unsigned > math.MaxInt64 {
+		return c.NewBigUint64(unsigned)
+	}
+
+	return c.NewInt64(int64(unsigned))
 }
 
 // GoComplexToJs converts Go complex numbers to JS objects with real/imag properties.
@@ -304,8 +326,6 @@ func (tracker *Tracker[T]) convertReflectValue(c *Context, v any) (*Value, error
 	}
 
 	switch rtype.Kind() {
-	case reflect.Func:
-		return FuncToJS(c, v)
 	case reflect.Struct:
 		return tracker.GoStructToJs(c, rtype, rval)
 	case reflect.Slice:
@@ -322,6 +342,17 @@ func (tracker *Tracker[T]) convertReflectValue(c *Context, v any) (*Value, error
 		return tracker.GoMapToJs(c, rval)
 	case reflect.Array:
 		return tracker.GoArrayToJs(c, rval)
+	}
+
+	return simpleKindToJs(c, v, rtype, rval)
+}
+
+// simpleKindToJs converts what has no other values in it. It is not a part of convertReflectValue, see
+// TestGenericFunctionsHaveNoJumpTable.
+func simpleKindToJs(c *Context, v any, rtype reflect.Type, rval reflect.Value) (*Value, error) {
+	switch rtype.Kind() {
+	case reflect.Func:
+		return FuncToJS(c, v)
 	case reflect.Chan:
 		return ChannelToJSObjectValue(c, rtype, rval)
 	case reflect.UnsafePointer:

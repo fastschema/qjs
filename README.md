@@ -1,4 +1,4 @@
-# QJS - JavaScript in Go with QuickJS and Wazero
+# QJS - JavaScript in Go with QuickJS
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/fastschema/qjs#section-readme" target="_blank" rel="noopener">
@@ -26,40 +26,48 @@
 	</a>
 </p>
 
-QJS is a CGO-Free, modern, secure JavaScript runtime for Go applications, built on the powerful QuickJS engine and Wazero WebAssembly runtime.
+QJS is a CGO-Free, modern JavaScript runtime for Go applications, built on the powerful QuickJS engine. QuickJS is compiled ahead of time to machine code, which is part of the Go package.
 
-QJS allows you to run JavaScript code safely and efficiently, with full support for ES2023 features, async/await, and Go-JS interoperability.
+QJS allows you to run JavaScript code that you trust efficiently, with full support for ES2023 features, async/await, and Go-JS interoperability.
 
 ## Features
 
-- **JavaScript ES6+ Support**: Full ES2023 compatibility via QuickJS (NG fork).
-- **WebAssembly Execution**: Secure, sandboxed runtime using Wazero.
+- **JavaScript ES6+ Support**: Full ES2023 compatibility via QuickJS.
+- **Machine Code Included**: Fast execution without a compile step at the start, see [Platforms](#platforms).
+- **Just-in-Time Compiler**: Functions and loops that run often become machine code, see [Just-in-time compiler](#just-in-time-compiler).
 - **Go-JS Interoperability**: Seamless data conversion between Go and JavaScript.
 - **ProxyValue Support**: Zero-copy sharing of Go values with JavaScript via lightweight proxies.
 - **Function Binding**: Expose Go functions to JavaScript and vice versa.
 - **Async/Await**: Full support for asynchronous JavaScript execution.
-- **Memory Safety**: Memory-safe execution environment with configurable limits.
-- **No CGO Dependencies**: Pure Go implementation with WebAssembly.
+- **Limits**: Configurable limits for memory, stack and execution time.
+- **No CGO Dependencies**: No C compiler or shared library is needed.
 
 ## Benchmarks
 
-JavaScript engines for Go that do not need CGO, measured in December 2026 with the same program:
+JavaScript engines for Go, measured in January 2027 with the same program. Engines that need cgo are at the end, and the best results without cgo are bold:
 
-| Engine | V8 benchmark suite 7 (higher is better) | Process 2 KB of JSON | Call a Go function | Clean runtime with a loaded library | Go version |
-| --- | --- | --- | --- | --- | --- |
-| **QJS** | 540 | 300 µs | 0.8 µs | **50 µs** | **1.22** |
-| [goja](https://github.com/dop251/goja) | 480 | 145 µs | 0.1 µs | 800 µs | 1.26 |
-| [sobek](https://github.com/grafana/sobek) | 330 | 190 µs | 0.1 µs | 1,300 µs | 1.26 |
-| [modernc.org/quickjs](https://pkg.go.dev/modernc.org/quickjs) v0.28.0 | 850 | 160 µs | 0.3 µs | 6,800 µs | 1.26 |
-| [moejs](https://github.com/MoeForge/moejs) v0.1.1 | 2,900 | 35 µs | 0.05 µs | 500 µs | 1.25 |
-| [beastjs](https://github.com/liustack/beastjs) v0.36.6 | 3,000 | 40 µs | 0.2 µs | 2,900 µs | 1.26 |
-| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 | 3,800 | **30 µs** | 0.2 µs | 1,100 µs | 1.25 |
-| [ekuma](https://github.com/hajimehoshi/ekuma) v0.6.1 | **4,200** | 60 µs | 0.07 µs | 1,600 µs | 1.27 |
+| Engine | cgo | JIT | V8 benchmark suite 7 (higher is better) | Process 2 KB of JSON | Call a Go function | Clean runtime with a loaded library | Go version |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **QJS** | no | yes | **30,800** | **15 µs** | 0.2 µs | **90 µs** | **1.22** |
+| **QJS** | no | no | 4,000 | 20 µs | 0.2 µs | **75 µs** | **1.22** |
+| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 | no | yes | 17,900 | 24 µs | 0.17 µs | 1,100 µs | 1.25 |
+| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 | no | no | 4,600 | 23 µs | 0.15 µs | 790 µs | 1.25 |
+| [ekuma](https://github.com/hajimehoshi/ekuma) v0.6.1 | no | no | 5,200 | 44 µs | 0.06 µs | 1,300 µs | 1.27 |
+| [beastjs](https://github.com/liustack/beastjs) v0.36.6 | no | no | 3,600 | 30 µs | 0.17 µs | 2,500 µs | 1.26 |
+| [moejs](https://github.com/MoeForge/moejs) v0.1.1 | no | no | 3,100 | 30 µs | **0.04 µs** | 290 µs | 1.25 |
+| [modernc.org/quickjs](https://pkg.go.dev/modernc.org/quickjs) v0.28.0 | no | no | 1,100 | 135 µs | 0.25 µs | 6,400 µs | 1.26 |
+| [goja](https://github.com/dop251/goja) | no | no | 600 | 120 µs | 0.1 µs | 670 µs | 1.26 |
+| [sobek](https://github.com/grafana/sobek) | no | no | 420 | 155 µs | 0.1 µs | 880 µs | 1.26 |
+| [v8go](https://github.com/tommie/v8go) v0.46.0 | yes | yes | 71,000 | 23 µs | 1.2 µs | 5,700 µs | 1.19 |
+| [v8go](https://github.com/tommie/v8go) v0.46.0 | yes | no | 4,700 | 25 µs | 0.75 µs | 5,600 µs | 1.19 |
+| [quickjs-go](https://github.com/buke/quickjs-go) v0.7.8 | yes | no | 1,700 | 120 µs | 7.4 µs | 1,200 µs | 1.21 |
 
-- *Clean runtime with a loaded library* is the time to get a runtime that no other request has used, with a library of 400 functions and classes, and to call one small function. QJS uses a [snapshot](#snapshots). The other engines run the library each time.
-- The results are rounded, and can change by about 15% between two runs.
+- *Clean runtime with a loaded library* is the time to create a runtime, to run a library of 400 functions and classes, and to call one small function. QJS copies the memory of an earlier runtime when it has run the same code often enough, and the result does not depend on the time or on random numbers. The other engines run the library each time.
+- The results are rounded, and can change by about 15% between two runs. Small differences say nothing.
+- Engines with a just-in-time compiler (JIT) have two lines. QJS and v8go use it by default, and were also measured with `DisableJIT` and `--jitless`. The JIT of go-quickjs is experimental, and needs the build tag `quickjs_jit` and the option `WithJIT()`.
+- QJS has no JIT on arm64 with macOS or Windows and on ARM with 32 bits. Compare its line without JIT with the other engines there.
 
-QJS is a good choice when scripts must not share state between requests, when you want them to run inside the sandbox of a WebAssembly module, or when you need an older Go version. For scripts that mostly calculate, the newest engines are much faster.
+QJS is the fastest engine without cgo in this table for calculations, JSON and clean runtimes. Scripts that mostly call small Go functions are faster with moejs, ekuma, goja or sobek. V8 is more than twice as fast for long calculations, but it needs cgo, and calls between Go and JavaScript and new runtimes take longer.
 
 *Benchmarks run on AMD Ryzen 7 7840HS, Go 1.27.5, Linux (container)*
 
@@ -471,6 +479,8 @@ fmt.Printf("Factorial(5): %d\n", result.GetPropertyStr("fact5").Int32())
 result.Free()
 ```
 
+All runtimes of a process share bytecode, and also source code that runs more than once with the same file name. The first runtime does the work, and the others only load the functions that scripts call. QJS keeps up to 64 MiB of such code in memory.
+
 ### ProxyValue Support
 
 ProxyValue is a feature that allows you to pass Go values directly to JavaScript without full serialization, enabling efficient sharing of complex objects, functions, and resources.
@@ -716,80 +726,22 @@ import "github.com/fastschema/qjs"
 ## Architecture
 
 ```
-┌─────────────┐      ┌─────────────┐      ┌─────────────┐
-│   Your Go   │      │   Wazero    │      │   QuickJS   │
-│ Application │ ---> │ WebAssembly │ ---> │ JavaScript  │
-│             │      │  Runtime    │      │   Engine    │
-└─────────────┘      └─────────────┘      └─────────────┘
-       ^                    ^                     ^
-       │                    │                     │
-   Structured           Sandboxed              ES2023
-      Data              Execution            JavaScript
-       │                    │                     │
-       └────────────────────┴─────────────────────┘
-                           QJS
+csrc/*.c (with QuickJS) ── Zig (Clang, LLD) ──> qjs_amd64.bin, qjs_arm64.bin, qjs_arm.bin
 ```
 
-### Snapshots
+QuickJS is compiled to machine code, which is part of the Go package. At run time, QJS loads it into memory once and calls it on a stack of its own. Each runtime has its own region of address space with its stack and its memory. QuickJS does not use the C library or the operating system directly: when it needs a file, the time or more memory, it asks Go.
 
-A snapshot holds the state of a runtime after its scripts have run. Creating a runtime from a snapshot is much faster than creating a new one and running the scripts again. Use it when each request needs a clean runtime:
+### Platforms
 
-```go
-package main
+QJS runs on Linux, macOS and Windows, on arm64 and on amd64 processors with SSE4.2 (since about 2009). On Linux, it also runs on ARM processors with 32 bits since ARMv7 (`GOARCH=arm GOARM=7`), which was only tested in an emulator so far. Programs for other platforms can be compiled, but `qjs.New` returns `ErrUnsupportedPlatform`.
 
-import (
-	"fmt"
-	"log"
+A runtime reserves 4 GiB of address space, but only uses the memory that it needs: about 5 MiB for the stack (6 MiB on arm64) and 1 MiB for the start.
 
-	"github.com/fastschema/qjs"
-)
+On ARM with 32 bits, all runtimes of a process share an address space of 2 to 4 GiB with the rest of the program. A runtime reserves 64 MiB of it, so a script can use about 57 MiB, or what `MemoryLimit` needs, at most 512 MiB. About 50 runtimes fit with 64 MiB each, and about 100 with a `MemoryLimit` of 16 MiB. `qjs.New` returns an error when no address space is left.
 
-func main() {
-	rt, err := qjs.New()
-	if err != nil {
-		log.Fatal(err)
-	}
+### Just-in-time compiler
 
-	if _, err = rt.Eval("setup.js", qjs.Code(`
-		let count = 0;
-		function handle(name) { return "Hello " + name + ", request " + ++count; }
-	`)); err != nil {
-		log.Fatal(err)
-	}
-
-	snapshot, err := rt.Snapshot()
-	if err != nil {
-		log.Fatal(err)
-	}
-	rt.Close()
-
-	// Put gives a runtime the state of the snapshot again.
-	pool := snapshot.NewPool(3)
-
-	for _, name := range []string{"Alice", "Bob"} {
-		rt, err := pool.Get()
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		result, err := rt.Eval("request.js", qjs.Code(fmt.Sprintf("handle(%q)", name)))
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		fmt.Println(result.String()) // always "request 1"
-		result.Free()
-		pool.Put(rt)
-	}
-}
-```
-
-- `snapshot.New()` creates a runtime without a pool. `snapshot.Recycle(rt)` closes a runtime and returns a new one that uses the same memory.
-- The runtimes have the options of the original runtime, but their own random numbers and `performance.now()`.
-- Go functions are shared by all runtimes of a snapshot. They must be safe for concurrent use, and must use `this.Context()` instead of the context of the original runtime. Set functions that need values of the current request in the setup functions of `snapshot.NewPool`.
-- Do not use a runtime or its values after `pool.Put(rt)` or `snapshot.Recycle(rt)`.
-- Files that scripts have opened are not part of a snapshot.
-- `rt.Snapshot()` returns an error if the runtime was created with `DisableBuildCache` or `ProxyFunction`. Such a runtime has its own compiled QuickJS module, which is released when the runtime is closed, but the runtimes of a snapshot need to share it. Most programs do not set these options.
+On amd64, and on arm64 with Linux, functions and loops that run often are translated to machine code. Short scripts never start the compiler. Its memory is not part of `MemoryLimit`: it starts with 1 MiB for the code, and needs at most 112 MiB for a runtime. This memory can be written and executed. If the system does not allow that, or if there is no memory left, scripts run without the compiler and have the same results. Set `DisableJIT` to switch it off.
 
 ## API Reference
 
@@ -801,7 +753,6 @@ func main() {
 | `Context` | JavaScript execution context |
 | `Value` | JavaScript value wrapper |
 | `Pool` | Runtime pool for performance |
-| `Snapshot` | State of a runtime, to create more runtimes quickly |
 | `ProxyRegistry` | Thread-safe registry for ProxyValue objects |
 
 ### Key Methods
@@ -813,8 +764,6 @@ rt.Close()                               // Cleanup runtime
 ctx.Eval(filename, code, flags...)        // Execute JavaScript
 rt.Load(filename, code)                  // Load module
 rt.Compile(filename, code)               // Compile to bytecode
-snapshot, err := rt.Snapshot()           // Save the state of the runtime
-rt, err := snapshot.New()                // Create a runtime with this state
 ...
 
 // Context Operations  
@@ -850,33 +799,32 @@ type Option struct {
     CWD                string  // Host directory that scripts see as "/", default: no access to files
     FS                 fs.FS   // Read-only file system, used instead of CWD
     ModuleLoader       func(name string) (string, error) // Returns the source code of a module
-    ModuleConfig       func(wazero.ModuleConfig) wazero.ModuleConfig // Changes the clock, environment, ...
     MaxStackSize       int     // Stack size limit in bytes, default and maximum: 1 MiB
     MemoryLimit        int     // Memory usage limit  
     MaxExecutionTime   int     // Time limit in milliseconds for each call into the runtime
     GCThreshold        int     // GC trigger threshold
-    CacheDir           string  // Compilation cache directory
+    DisableJIT         bool    // Runs scripts without the just-in-time compiler (only amd64 and Linux on arm64 have one)
 }
 ```
 
 ## Performance & Security
 
 **Optimization Tips:**
-1. Use runtime pools for concurrent applications. If each request needs a clean runtime, use the pool of a [snapshot](#snapshots).
-2. Compile frequently-used scripts to bytecode.
+1. Use runtime pools for concurrent applications. If each request needs a clean runtime, create one: `qjs.New` takes less than a millisecond.
+2. Use the same file name when you evaluate the same code again, so that runtimes can share it. For large scripts, compile them once and use the bytecode.
 3. Use ProxyValue for large objects or shared state to avoid serialization overhead.
 4. Minimize small object conversions between Go and JS - prefer ProxyValue for complex types.
 5. Set appropriate memory limits.
 
 **Security**
 
+**Only run scripts that you have written or reviewed.** QJS is not a sandbox for code of strangers. QuickJS runs as machine code in the process of your program, so a bug in the engine can crash the process or give a script access to its memory. Run code that you do not trust in another process with the protection of the operating system.
+
+QJS protects against mistakes in scripts:
+
 - **No file access by default.** Set `FS` to give scripts a read-only file system. Set `CWD` to give them a directory, for example `"."` for the working directory. Scripts can read, change and delete the files in it.
-- **The system clock is available** to scripts. Use `ModuleConfig` to replace it, for example with `config.WithWalltime(...)`. Environment variables are only visible if you add them with `config.WithEnv(...)`.
-- **Set `MemoryLimit` and `MaxExecutionTime`** for code that you do not trust. There is no limit by default.
-- **No network access** from JavaScript (unless explicitly allowed).
-- **Contained memory** - QuickJS runs in WebAssembly and can not access the memory of the Go process.
-- **No CGO attack surface**.
-- **Deterministic resource cleanup**.
+- **Set `MemoryLimit` and `MaxExecutionTime`** to stop scripts that need too much. There is no limit by default.
+- **No network access and no environment variables** of the process. The system clock is available.
 
 ### Memory Management
 
@@ -903,19 +851,17 @@ defer result.Free()
 ```
 
 **Choose QJS when you need:**
-- Secure modern JavaScript features.
-- Single dependency (Wazero), no CGO.
-- Supports plugin systems and user-generated code.
-- Compliant with strict security requirements.
+- Modern JavaScript features.
+- No CGO and no dependencies.
+- Plugins and scripts that you review before you run them.
 - High performance with low memory footprint.
 
 ## Building from Source
 
 ### Prerequisites
 
-- Go 1.23.0+
-- WASI SDK (for WebAssembly compilation)
-- CMake 3.16+
+- Go 1.22.0+
+- [Zig](https://ziglang.org/) 0.17.1, only if you change the C code
 - Make
 
 ### Quick Build
@@ -923,15 +869,10 @@ defer result.Free()
 **Development Setup:**
 
 ```bash
-# Clone with submodules
-git clone --recursive https://github.com/fastschema/qjs.git
+git clone https://github.com/fastschema/qjs.git
 cd qjs
 
-# Install WASI SDK (Linux/macOS)
-curl -L https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-20/wasi-sdk-20.0-linux.tar.gz | tar xz
-sudo mv wasi-sdk-20.0 /opt/wasi-sdk
-
-# Build WebAssembly module
+# Compile the C code to machine code
 make build
 
 # Run tests
@@ -983,12 +924,13 @@ MIT License - see [LICENSE](LICENSE) file.
 Built on the shoulders of giants:
 
 - **[QuickJS](https://bellard.org/quickjs/)** by Fabrice Bellard - The elegant JavaScript engine.
-- **[Wazero](https://wazero.io/)** - Pure Go WebAssembly runtime.
-- **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** - Maintained QuickJS fork.
+- **[beastjs](https://github.com/liustack/beastjs)** - The register machine that makes QuickJS fast.
+- **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** - Maintained QuickJS fork, the source of the `qjs:std` and `qjs:os` modules.
+- **[musl](https://musl.libc.org)** - The mathematical functions.
 
 ---
 
-**Ready to run JavaScript safely in your Go apps?**
+**Ready to run JavaScript in your Go apps?**
 
 ```bash
 go get github.com/fastschema/qjs

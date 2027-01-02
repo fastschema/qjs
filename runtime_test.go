@@ -3,10 +3,6 @@ package qjs_test
 import (
 	"context"
 	"fmt"
-	"math/rand"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,7 +10,6 @@ import (
 	"github.com/fastschema/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/tetratelabs/wazero"
 )
 
 func testConcurrentRuntimeExecution(t *testing.T, threadID int) {
@@ -139,38 +134,14 @@ func TestRuntime(t *testing.T) {
 		assert.NotZero(t, rt.Raw(), "Runtime raw pointer should not be zero")
 	})
 
-	t.Run("RuntimeCreationWithInvalidProxyFunction", func(t *testing.T) {
-		invalidFunc := "invalidFunction"
-		_, err := qjs.New(qjs.Option{ProxyFunction: invalidFunc})
-		assert.Error(t, err, "Creating runtime with invalid proxy function should return error")
-	})
-
 	t.Run("RuntimeCreationWithCanceledContext", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err := qjs.New(qjs.Option{
 			Context:            ctx,
 			CloseOnContextDone: true,
-			DisableBuildCache:  true,
 		})
 		assert.Error(t, err, "Creating runtime with canceled context should return error")
-	})
-
-	t.Run("TruncatedWasmBytes", func(t *testing.T) {
-		// Too short to be valid WASM
-		truncatedWasmBytes := []byte{0x00, 0x61, 0x73}
-
-		_, err := qjs.New(qjs.Option{QuickJSWasmBytes: truncatedWasmBytes})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to create global compiled module")
-		assert.Contains(t, err.Error(), "failed to compile qjs module")
-		t.Logf("Truncated WASM error: %v", err)
-	})
-
-	t.Run("RuntimeCreationWithErrorStartFunction", func(t *testing.T) {
-		invalidStartFunc := "QJS_Panic"
-		_, err := qjs.New(qjs.Option{StartFunctionName: invalidStartFunc})
-		assert.Error(t, err, "Creating runtime with invalid start function should return error")
 	})
 
 	t.Run("FreeQJSRuntimePanicOnDuplicateFree", func(t *testing.T) {
@@ -213,7 +184,6 @@ func TestRuntime(t *testing.T) {
 		rt := must(qjs.New(qjs.Option{
 			Context:            ctx,
 			CloseOnContextDone: true,
-			DisableBuildCache:  true,
 		}))
 		cancel() // Cancel context to simulate error
 		assert.Panics(t, func() {
@@ -239,62 +209,6 @@ func TestRuntime(t *testing.T) {
 		assert.Panics(t, func() {
 			rt.FreeHandle(ptr)
 		}, "FreeHandle should panic on invalid handle")
-	})
-
-	t.Run("CustomQuickJSWasmBytesGlobalCache", func(t *testing.T) {
-		rt1, err := qjs.New()
-		require.NoError(t, err, "Normal runtime creation should succeed")
-		defer rt1.Close()
-
-		// Verify it works
-		val, err := rt1.Eval("test.js", qjs.Code("42"))
-		require.NoError(t, err)
-		assert.Equal(t, int32(42), val.Int32())
-		val.Free()
-
-		invalidBytes := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-		_, err = qjs.New(qjs.Option{QuickJSWasmBytes: invalidBytes})
-		assert.Error(t, err, "Creating runtime with invalid QuickJSWasmBytes should return error")
-
-		rt2, err := qjs.New()
-		require.NoError(t, err, "Normal runtime creation should still work after invalid attempt")
-		defer rt2.Close()
-	})
-
-	t.Run("CacheDirOption", func(t *testing.T) {
-		cacheDir := t.TempDir()
-		rt1, err := qjs.New(qjs.Option{CacheDir: cacheDir, DisableBuildCache: true})
-		require.NoError(t, err)
-
-		val, err := rt1.Eval("test.js", qjs.Code("21 + 21"))
-		require.NoError(t, err)
-		assert.Equal(t, int32(42), val.Int32())
-		val.Free()
-
-		rt1.Close()
-		entries, err := os.ReadDir(cacheDir)
-		require.NoError(t, err)
-		assert.NotEmpty(t, entries, "Cache directory should not be empty")
-	})
-
-	t.Run("CacheDirWithEmptyString", func(t *testing.T) {
-		rt, err := qjs.New(qjs.Option{CacheDir: "", DisableBuildCache: true})
-		require.NoError(t, err)
-		defer rt.Close()
-
-		val, err := rt.Eval("test.js", qjs.Code("2 * 21"))
-		require.NoError(t, err)
-		assert.Equal(t, int32(42), val.Int32())
-		val.Free()
-	})
-
-	t.Run("CacheDirWithInvalidPath", func(t *testing.T) {
-		file := filepath.Join(t.TempDir(), "file")
-		require.NoError(t, os.WriteFile(file, nil, 0o600))
-
-		_, err := qjs.New(qjs.Option{CacheDir: filepath.Join(file, "cache"), DisableBuildCache: true})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to create compilation cache")
 	})
 }
 
@@ -501,15 +415,14 @@ func TestPoolSetupFunctionHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("PoolGetErrorDueToInvalidWASMBytes", func(t *testing.T) {
-		// Test that pool setup function handles invalid WASM bytes gracefully
-		invalidBytes := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
-		setupFunc := createSetupFunction("setupValue", "test", true, fmt.Errorf("invalid WASM bytes"))
+	t.Run("PoolGetErrorDueToCanceledContext", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 
-		pool := qjs.NewPool(3, qjs.Option{QuickJSWasmBytes: invalidBytes}, setupFunc)
+		pool := qjs.NewPool(3, qjs.Option{Context: ctx, CloseOnContextDone: true})
 		rt, err := pool.Get()
 		assert.Nil(t, rt)
-		assert.Error(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 
@@ -649,15 +562,14 @@ func TestRandomNumbers(t *testing.T) {
 	}
 
 	assert.NotEqual(t, random(qjs.Option{}), random(qjs.Option{}))
+}
 
-	// The numbers can be repeated with an own source.
-	fixed := qjs.Option{ModuleConfig: func(config wazero.ModuleConfig) wazero.ModuleConfig {
-		return config.WithRandSource(rand.New(rand.NewSource(1)))
-	}}
-	assert.Equal(t, random(fixed), random(fixed))
-
-	_, err := qjs.New(qjs.Option{ModuleConfig: func(config wazero.ModuleConfig) wazero.ModuleConfig {
-		return config.WithRandSource(strings.NewReader(""))
-	}})
-	require.ErrorContains(t, err, "QuickJS could not be initialized")
+// The clock of Go can stand still for half a millisecond on Windows.
+func TestPreciseClock(t *testing.T) {
+	rt := newTestRuntime(t, qjs.Option{})
+	assert.Equal(t, int32(1), evalInt(t, rt, `{
+		const times = new Set();
+		for (const start = performance.now(); performance.now() - start < 20;) times.add(performance.now());
+		Number(times.size > 200)
+	}`))
 }

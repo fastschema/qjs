@@ -1,16 +1,14 @@
 package qjs
 
 import (
-	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"maps"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"sync"
-
-	"github.com/tetratelabs/wazero/api"
+	"unsafe"
 )
 
 // ProxyRegistry stores Go functions that can be called from JavaScript.
@@ -23,6 +21,9 @@ type ProxyRegistry struct {
 	ids     *rand.ChaCha8
 	proxies map[uint64]any
 	context *Context
+	// order has all IDs, and known their positions in it. They are nil when the history is not used.
+	order []uint64
+	known map[uint64]int
 }
 
 // maxProxyID keeps IDs exact when they are stored in a JavaScript number.
@@ -38,6 +39,7 @@ func NewProxyRegistry() *ProxyRegistry {
 	return &ProxyRegistry{
 		ids:     rand.NewChaCha8(seed),
 		proxies: make(map[uint64]any),
+		known:   make(map[uint64]int),
 	}
 }
 
@@ -48,17 +50,19 @@ func (r *ProxyRegistry) Register(fn any) uint64 {
 		return 0
 	}
 
+	// The ID of a type is odd, so that QuickJS can see that Go needs the content of the object.
+	kind := uint64(0)
+	if _, isType := fn.(goType); isType {
+		kind = 1
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	for {
-		id := r.ids.Uint64() & maxProxyID
-		if _, exists := r.proxies[id]; id != 0 && !exists {
-			r.proxies[id] = fn
+	id := r.newID(kind)
+	r.proxies[id] = fn
 
-			return id
-		}
-	}
+	return id
 }
 
 // Get retrieves a function by its ID.
@@ -114,33 +118,62 @@ func (r *ProxyRegistry) Clear() {
 	r.mu.Unlock()
 }
 
-// copyProxies returns a copy of the entries for the registry of another runtime.
-func (r *ProxyRegistry) copyProxies() map[uint64]any {
+// newID returns an ID that nothing uses. Kind is 0 or 1.
+func (r *ProxyRegistry) newID(kind uint64) uint64 {
+	for {
+		id := r.ids.Uint64()&(maxProxyID-1) | kind
+		if _, exists := r.proxies[id]; id > 1 && !exists {
+			if r.known != nil {
+				r.known[id] = len(r.order)
+				r.order = append(r.order, id)
+			}
+
+			return id
+		}
+	}
+}
+
+// position returns how many IDs were created before this one. That is the same in all runtimes that
+// have done the same.
+func (r *ProxyRegistry) position(id uint64) (int, bool) {
+	if id <= math.MaxUint32 {
+		return 0, false
+	}
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	return maps.Clone(r.proxies)
+	position, ok := r.known[id]
+
+	return position, ok
 }
 
-// JsFunctionProxy is the Go host function that will be imported by the WASM module.
-// It corresponds to the following C declaration:
-//
-//	__attribute__((import_module("env"), import_name("jsFunctionProxy")))
-//	extern JSValue jsFunctionProxy(JSContext *ctx, JSValueConst this, int argc, JSValueConst *argv);
-//
-// Parameters:
-//   - ctx: 	JSContext pointer
-//   - this: 	JSValueConst this (the "this" value)
-//   - argc: 	int argc (number of arguments)
-//   - argv: 	pointer to argv (an array of JSValueConst/JSValue, each 8 bytes - uint64)
-type JsFunctionProxy = func(
-	ctx context.Context,
-	module api.Module,
-	jsCtx uint32,
-	thisVal uint64,
-	argc uint32,
-	argv uint32,
-) (rs uint64)
+func (r *ProxyRegistry) forgetPositions() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.known, r.order = nil, nil
+}
+
+// positions returns for each position if the ID is in use.
+func (r *ProxyRegistry) positions() []bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	used := make([]bool, len(r.order))
+	for i, id := range r.order {
+		_, used[i] = r.proxies[id]
+	}
+
+	return used
+}
+
+// What kind of function QuickJS calls. Keep it in sync with csrc/function.c.
+const (
+	functionIsAsync = 1 << iota
+	// functionBorrows is set if the function only uses the arguments until it returns.
+	functionBorrows
+)
 
 // goFunction is the registry entry of a function that scripts can call.
 type goFunction struct {
@@ -150,24 +183,19 @@ type goFunction struct {
 }
 
 // callGoFunction runs the Go function that a script calls. It handles parameter extraction,
-// error recovery, and result conversion between JS and Go. See JsFunctionProxy for the
-// parameters.
+// error recovery, and result conversion between JS and Go. Argv is the address of the
+// arguments, which have 8 bytes each.
 func (r *Runtime) callGoFunction(thisVal uint64, argc uint32, argv uint32) uint64 {
-	// Nested calls must not use the functions of the calls that wait for this one.
-	depth := r.gate.depth
-	level := depth + 1
-	r.gate.level = level
-
-	defer func() { r.gate.level = depth }()
-
-	goFunc, this, err := getProxyFuncParams(r.registry, r.mem.mem, thisVal, argc, argv)
+	goFunc, call, err := r.readGoCall(thisVal, argc, argv)
 	if err != nil {
 		return r.throwHeld(err)
 	}
 
-	result, exception := r.runGoFunction(goFunc, this, depth, level)
+	this := &call.this
+
+	result, exception := r.runGoFunction(goFunc, this)
 	// The arguments are used until here.
-	defer runtime.KeepAlive(this)
+	defer r.calls.finish(call)
 
 	// The runtime was closed or aborted in the meantime.
 	if failure := r.failure.Load(); failure != nil {
@@ -188,13 +216,13 @@ func (r *Runtime) callGoFunction(thisVal uint64, argc uint32, argv uint32) uint6
 
 // runGoFunction runs the Go function while other goroutines can use the runtime.
 // It returns the result, or the value to throw.
-func (r *Runtime) runGoFunction(goFunc Function, this *This, depth, level int) (result, exception *Value) {
+func (r *Runtime) runGoFunction(goFunc Function, this *This) (result, exception *Value) {
 	returned := false
 
-	r.gate.release()
+	depth := r.gate.release()
 
 	defer func() {
-		r.gate.resume(depth, level)
+		r.gate.resume(depth)
 
 		// runtime.Goexit was called, so the script can not go on.
 		if !returned {
@@ -221,12 +249,12 @@ func (r *Runtime) runGoFunction(goFunc Function, this *This, depth, level int) (
 	return result, exception
 }
 
-// minCollectSize is the smallest size of the WASM memory that starts a garbage
+// minCollectSize is the smallest size of the memory that starts a garbage
 // collection.
 const minCollectSize = 16 << 20
 
-// collectArguments starts a garbage collection when the WASM memory has doubled. Go
-// does not know how much WASM memory the arguments use that it could free.
+// collectArguments starts a garbage collection when the memory has doubled. Go
+// does not know how much memory the arguments use that it could free.
 func (r *Runtime) collectArguments() {
 	if size := r.mem.mem.Size(); size >= max(minCollectSize, 2*r.collectedSize) {
 		r.collectedSize = size
@@ -284,83 +312,195 @@ func handlePanicRecovery(this *This, r any) *Value {
 // function ID, context ID, async flag and promise.
 const minProxyFuncArgs = 4
 
-// getProxyFuncParams extracts and validates parameters for proxy function calls.
-// It parses WASM memory to extract function ID, context, arguments, and async information.
-func getProxyFuncParams(
-	registry *ProxyRegistry,
-	mem api.Memory,
-	thisRef uint64,
-	argc uint32,
-	argv uint32,
-) (Function, *This, error) {
-	args := readArgsFromWasmMem(mem, argc, argv)
-	if len(args) < minProxyFuncArgs {
+// goCall holds what a Go function gets from a script, so that a call needs few allocations.
+type goCall struct {
+	this This
+	// values holds this, the promise and the arguments.
+	values    [goCallValues]Value
+	arguments [maxInlineArgs]*Value
+	handles   *goCallHandles
+	// group is the group that handles is part of. It is nil when the function only borrows its
+	// arguments. The next call uses the same memory then.
+	group *goCallGroup
+	// next is the next one that is not used, see goCalls.
+	next *goCall
+}
+
+type goCallHandles [goCallValues]Handle
+
+// goCallGroup holds the handles of several calls that one script makes, because a finalizer takes
+// longer than all the rest of a call. The values are freed when Go does not use any of them any more.
+// They must be apart from goCall: the garbage collector never frees an object with a finalizer that
+// refers to itself.
+type goCallGroup struct {
+	// calls has the finalizer, because a copy of a Value only refers to its handle.
+	calls []goCallHandles
+	// used is the number of calls that have handles.
+	used int
+	// managed is true if calls has a finalizer.
+	managed bool
+}
+
+// goCalls is used while the gate is held.
+type goCalls struct {
+	// group is for the next calls, or nil. Block has a goCall for each call that the group has room for.
+	group *goCallGroup
+	block []goCall
+	// borrowed is a list of memory for functions that only borrow their arguments.
+	borrowed *goCall
+}
+
+const (
+	maxInlineArgs = 4
+	goCallValues  = 2 + maxInlineArgs
+	// maxGroupCalls limits how many values stay because Go still uses another one.
+	maxGroupCalls = 16
+)
+
+// newCall returns memory for the values of a call.
+func (calls *goCalls) newCall(borrows bool) *goCall {
+	if borrows {
+		call := calls.borrowed
+		if call == nil {
+			return &goCall{handles: &goCallHandles{}}
+		}
+
+		calls.borrowed, call.next = call.next, nil
+
+		return call
+	}
+
+	group := calls.group
+	if group == nil || group.used == len(group.calls) {
+		// Most scripts that call a function only do it once.
+		size := 1
+		if group != nil {
+			size = min(2*len(group.calls), maxGroupCalls)
+		}
+
+		group = &goCallGroup{calls: make([]goCallHandles, size)}
+		calls.group, calls.block = group, make([]goCall, size)
+	}
+
+	call := &calls.block[group.used]
+	call.handles, call.group = &group.calls[group.used], group
+	group.used++
+
+	return call
+}
+
+// reset is called when the outermost call ends. So the values that the next functions get do not stay
+// with the ones from before.
+func (calls *goCalls) reset() {
+	if calls.group != nil {
+		calls.group, calls.block = nil, nil
+	}
+}
+
+// readGoCall finds the function that the script calls, and reads its arguments from the memory of
+// the runtime.
+func (r *Runtime) readGoCall(thisRef uint64, argc, argv uint32) (Function, *goCall, error) {
+	if argc < minProxyFuncArgs {
 		return nil, nil, ErrInvalidProxyCall
 	}
 
-	functionID := args[0]         // The first argument is the function ID
-	contextID := args[1]          // The second argument is the context ID
-	isAsync := args[2] != 0       // The third argument is the async flag
-	values := args[promiseIndex:] // The promise and the arguments of the script
-
-	// QuickJS has passed the ownership of these values.
-	handles := make([]*Value, len(values))
-	for i, raw := range values {
-		handles[i] = registry.context.NewValue(newManagedHandle(registry.context.runtime, raw))
-	}
-
-	goFunc, goContext := retrieveGoResources(registry, functionID, contextID)
-	if goFunc == nil || goContext == nil {
+	data, ok := r.mem.mem.Read(argv, argc*Uint64ByteSize)
+	if !ok {
 		return nil, nil, ErrInvalidProxyCall
 	}
 
-	thisHandle := NewHandle(goContext.runtime, thisRef)
-	if isAsync {
-		thisHandle = newManagedHandle(goContext.runtime, thisRef)
+	word := func(i int) uint64 { return binary.LittleEndian.Uint64(data[i*Uint64ByteSize:]) }
+
+	// The first argument is the function ID, and the second one the context ID.
+	entry, _ := r.registry.Get(word(0))
+
+	goFunc, ok := entry.(*goFunction)
+	if !ok || word(1) != r.context.registryID {
+		return nil, nil, ErrInvalidProxyCall
 	}
 
-	return goFunc, &This{
-		context: goContext,
-		Value:   goContext.NewValue(thisHandle),
-		args:    handles[1:],
-		promise: handles[0],
+	// QuickJS has passed the ownership of the other values, unless the function borrows them.
+	kind := word(2)
+	isAsync := kind&functionIsAsync != 0
+	owned := kind&functionBorrows == 0
+	count := int(argc) - minProxyFuncArgs
+
+	call := r.calls.newCall(!owned && !isAsync)
+	call.this = This{
+		context: r.context,
+		Value:   call.set(0, thisRef, r, isAsync),
+		args:    call.arguments[:0],
+		promise: call.set(1, word(promiseIndex), r, owned),
 		isAsync: isAsync,
-	}, nil
+	}
+
+	if count > maxInlineArgs {
+		call.this.args = make([]*Value, 0, count)
+	}
+
+	for i := range count {
+		raw := word(minProxyFuncArgs + i)
+
+		var arg *Value
+
+		switch {
+		case i < maxInlineArgs:
+			arg = call.set(goCallValues-maxInlineArgs+i, raw, r, owned)
+		case owned:
+			arg = r.context.NewValue(newManagedHandle(r, raw))
+		default:
+			arg = r.context.newValue(raw)
+		}
+
+		call.this.args = append(call.this.args, arg)
+	}
+
+	return goFunc.call, call, nil
 }
 
 // promiseIndex is the position of the promise. It is undefined for sync functions.
 const promiseIndex = minProxyFuncArgs - 1
 
-// retrieveGoResources retrieves and validates Go function and context from the registry.
-func retrieveGoResources(
-	registry *ProxyRegistry,
-	functionID uint64,
-	contextID uint64,
-) (Function, *Context) {
-	fn, _ := registry.Get(functionID)
-	jsContext, _ := registry.Get(contextID)
-	goContext, _ := jsContext.(*Context)
+func (call *goCall) set(i int, raw uint64, r *Runtime, managed bool) *Value {
+	call.handles[i] = Handle{raw: raw, runtime: r, managed: managed}
+	call.values[i] = Value{handle: &call.handles[i], context: r.context}
 
-	goFunc, ok := fn.(*goFunction)
-	if !ok {
-		return nil, goContext
-	}
-
-	return goFunc.call, goContext
+	return &call.values[i]
 }
 
-// readArgsFromWasmMem reads the argument array from WASM memory with proper validation.
-// Each argument is 8 bytes (uint64) in little-endian format.
-func readArgsFromWasmMem(mem api.Memory, argc uint32, argv uint32) []uint64 {
-	args := make([]uint64, argc)
+// finish is called after the function has returned. It can have kept the values, so they are freed
+// when Go does not use any of them any more.
+func (calls *goCalls) finish(call *goCall) {
+	if call.group == nil {
+		*call.handles = goCallHandles{}
+		*call = goCall{handles: call.handles, next: calls.borrowed}
+		calls.borrowed = call
 
-	for i := range argc {
-		// Calculate the offset for the i-th argument
-		offset := argv + (i * 8)
-		data, _ := mem.Read(offset, 8)
-		// Convert the 8 bytes to a uint64 (little-endian encoding)
-		args[i] = binary.LittleEndian.Uint64(data)
+		return
 	}
 
-	return args
+	if !call.group.managed {
+		for i := range call.handles {
+			if call.handles[i].mustFree() {
+				call.group.managed = true
+				call.group.setFinalizer()
+
+				break
+			}
+		}
+	}
+
+	runtime.KeepAlive(call)
+}
+
+func (group *goCallGroup) setFinalizer() {
+	size := len(group.calls)
+
+	runtime.SetFinalizer(&group.calls[0], func(first *goCallHandles) {
+		for _, handles := range unsafe.Slice(first, size) {
+			for i := range handles {
+				handles[i].freeUnreachable()
+			}
+		}
+	})
 }

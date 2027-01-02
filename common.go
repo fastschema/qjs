@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"reflect"
 	"slices"
@@ -207,13 +206,13 @@ type Tracker[T uintptr | uint64] struct {
 	retries int
 	// failed is true when a value can not be converted to any type.
 	failed bool
+	// simple is true when packed values are not used, because one could not be converted.
+	simple bool
 }
 
 // NewTracker creates a new conversion context for tracking circular references.
 func NewTracker[T uintptr | uint64]() *Tracker[T] {
-	return &Tracker[T]{
-		processing: make(map[T]bool),
-	}
+	return &Tracker[T]{}
 }
 
 // Track registers an object for circular reference detection.
@@ -221,6 +220,10 @@ func NewTracker[T uintptr | uint64]() *Tracker[T] {
 func (tracker *Tracker[T]) Track(ptr T) bool {
 	if tracker.processing[ptr] {
 		return true
+	}
+
+	if tracker.processing == nil {
+		tracker.processing = make(map[T]bool)
 	}
 
 	tracker.processing[ptr] = true
@@ -829,14 +832,6 @@ func AnyToError(err any) error {
 	}
 
 	return fmt.Errorf("recovered from panic: %v", err)
-}
-
-// hashBytes computes a simple hash of the byte slice.
-func hashBytes(data []byte) uint64 {
-	h := fnv.New64a()
-	h.Write(data)
-
-	return h.Sum64()
 }
 
 // ParseTimezone attempts to parse a timezone string as either an IANA location name

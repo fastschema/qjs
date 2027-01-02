@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -275,6 +276,30 @@ func TestValueConversions(t *testing.T) {
 		val := ctx.NewString("hello")
 		defer val.Free()
 		assert.Equal(t, "hello", val.String())
+	})
+
+	// src.slice(n) again and again gives strings that share the memory of the first one.
+	t.Run("StringCutAgainAndAgain", func(t *testing.T) {
+		for _, text := range []string{strings.Repeat("word, ", 2000), strings.Repeat("từ 😀, ", 2000)} {
+			ctx.Global().SetPropertyStr("text", ctx.NewString(text))
+
+			ctx.SetFunc("length", func(this *qjs.This) (*qjs.Value, error) {
+				return this.Context().NewInt64(int64(len(this.Args()[0].String()))), nil
+			})
+
+			val := must(ctx.Eval("cut.js", qjs.Code(`(() => {
+				let s = text, n = text.length / 2000;
+				for (let i = 0; i < 20; i++) s = s.slice(n);
+				return { s, list: [s, s], [s]: 1, size: length(s) };
+			})()`)))
+			defer val.Free()
+
+			want := text[len(text)/2000*20:]
+			assert.Equal(t, want, val.GetPropertyStr("s").String())
+			assert.Equal(t, []string{want, want}, must(qjs.ToGoValue[[]string](val.GetPropertyStr("list"))))
+			assert.Equal(t, int64(len(want)), val.GetPropertyStr("size").Int64())
+			assert.Equal(t, int32(1), val.GetPropertyStr(want).Int32())
+		}
 	})
 
 	t.Run("JSONStringify", func(t *testing.T) {
