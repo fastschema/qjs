@@ -25,6 +25,7 @@ var (
 	virtualAlloc   = kernel32.NewProc("VirtualAlloc")
 	virtualFree    = kernel32.NewProc("VirtualFree")
 	virtualProtect = kernel32.NewProc("VirtualProtect")
+	flushCodeCache = kernel32.NewProc("FlushInstructionCache")
 
 	preciseSystemTime       = kernel32.NewProc("GetSystemTimePreciseAsFileTime")
 	queryPerformanceCounter = kernel32.NewProc("QueryPerformanceCounter")
@@ -117,6 +118,14 @@ func mapCode(code []byte, prepare func([]byte)) ([]byte, error) {
 	}
 
 	return memory, nil
+}
+
+// flushCode must be called on arm64 when machine code has changed.
+func flushCode(address, size uintptr) {
+	const currentProcess = ^uintptr(0)
+
+	// It can only fail with a wrong address.
+	_, _, _ = flushCodeCache.Call(currentProcess, address, size) //nolint:dogsled
 }
 
 // systemErrorNumber returns the number that Linux has for an error of Windows, or 0.

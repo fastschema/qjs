@@ -31,6 +31,13 @@ const (
 	exitReleaseGo = 9
 	exitFile      = 10
 	exitCode      = 11
+	// exitCodeFunction and exitFlushCode are only used on arm64.
+	exitCodeFunction = 12
+	exitFlushCode    = 13
+
+	codeProtect = 0
+	codeFlush   = 1
+	flushInGo   = 1
 
 	// JavaScript can use stackFactor times MaxStackSize, see csrc/qjs.h. The reserve is for C
 	// functions that do not check the stack.
@@ -395,6 +402,10 @@ func (inst *instance) handleExit(option *Option, reason uint64, args [4]uint64) 
 		return uint64(inst.files.do(inst.memory, args))
 	case exitCode:
 		return inst.growCode(args[0])
+	case exitCodeFunction:
+		return codeFunction(args[0])
+	case exitFlushCode:
+		flushCode(uintptr(args[0]), uintptr(args[1]))
 	default:
 		panic(errAborted)
 	}
@@ -405,7 +416,7 @@ func (inst *instance) handleExit(option *Option, reason uint64, args [4]uint64) 
 // isOutside returns true if what QuickJS does next can depend on more than the calls that it has got.
 func isOutside(reason uint64, args [4]uint64) bool {
 	switch reason {
-	case exitGrow, exitYield, exitReleaseGo, exitCode:
+	case exitGrow, exitYield, exitReleaseGo, exitCode, exitCodeFunction, exitFlushCode:
 		return false
 	case exitClock:
 		// See monotonic_ms in csrc/helpers.c.
@@ -456,11 +467,7 @@ func (inst *instance) growCode(size uint64) uint64 {
 		return 0
 	}
 
-	regionEnd := len(inst.region.data)
-	codeStart := regionEnd - codeSpace
-	start := codeStart + int(inst.codeSize)
-
-	err := inst.region.commitHuge(start, start+int(size), codeStart+hugePage, regionEnd, inst.region.commitCode)
+	address, err := inst.region.makeCode(int(inst.codeSize), int(inst.codeSize+size))
 	if err != nil {
 		inst.runtime.stopHistory()
 
@@ -469,7 +476,7 @@ func (inst *instance) growCode(size uint64) uint64 {
 
 	inst.codeSize += size
 
-	return uint64(uintptr(unsafe.Pointer(&inst.region.data[start])))
+	return uint64(address)
 }
 
 // close releases the memory, or lets the calls that still wait for Go functions do it.

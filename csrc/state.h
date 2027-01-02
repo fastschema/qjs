@@ -49,7 +49,21 @@ enum
   /* Returns the address of more memory of the given size that can be written and executed, or 0 when
    * there is none. It is always near the other memory of the instance, and is never given back. */
   HOST_CODE_MEMORY,
+  /* Returns a function of the system for machine code, see CODE_PROTECT. */
+  HOST_CODE_FUNCTION,
+  /* The arguments are the address and the size of machine code that has changed. */
+  HOST_FLUSH_CODE,
 };
+
+/* The first argument of HOST_CODE_FUNCTION. The result is 0 when the system needs no function. */
+enum
+{
+  /* void (*)(int): with 0 this thread can write to machine code and not run it, with 1 it is the other way. */
+  CODE_PROTECT,
+  /* void (*)(void *, size_t): must be called when machine code has changed. FLUSH_IN_GO means HOST_FLUSH_CODE. */
+  CODE_FLUSH,
+};
+#define FLUSH_IN_GO 1
 
 /* The first argument of HOST_FILE. The result is negative after an error, see errno.h. */
 enum
@@ -152,6 +166,13 @@ typedef struct
 
   /* std/quickjs-libc.c */
   uint64_t pending_signals;
+
+#if defined(__aarch64__)
+  /* engine/regvm-jit-a64.h: see HOST_CODE_FUNCTION. Writing is true while this thread can write to machine code. */
+  void (*code_protect)(int);
+  uintptr_t code_flush;
+  bool code_writing;
+#endif
 } state;
 
 static inline __attribute__((always_inline, const)) uint8_t *region_start(void)

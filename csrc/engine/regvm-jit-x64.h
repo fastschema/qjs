@@ -480,6 +480,9 @@ static void e_sub(Jit *j, uint32_t to)
 
 /* What was written from the address from on will run. */
 #define e_flush(j, from, size) ((void)0)
+#define jit_system() ((void)0)
+#define jit_unlock() ((void)0)
+#define jit_lock() ((void)0)
 
 #ifndef JIT_ASM_ONLY /* lre-jit-x64.h needs no more */
 static void jit_left(Jit *j, JSValue *F, int64_t *sp);

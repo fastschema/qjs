@@ -65,7 +65,7 @@ JavaScript engines for Go, measured in January 2027 with the same program. Engin
 - *Clean runtime with a loaded library* is the time to create a runtime, to run a library of 400 functions and classes, and to call one small function. QJS copies the memory of an earlier runtime when it has run the same code often enough, and the result does not depend on the time or on random numbers. The other engines run the library each time.
 - The results are rounded, and can change by about 15% between two runs. Small differences say nothing.
 - Engines with a just-in-time compiler (JIT) have two lines. QJS and v8go use it by default, and were also measured with `DisableJIT` and `--jitless`. The JIT of go-quickjs is experimental, and needs the build tag `quickjs_jit` and the option `WithJIT()`.
-- QJS has no JIT on arm64 with macOS or Windows and on ARM with 32 bits. Compare its line without JIT with the other engines there.
+- QJS has no JIT on ARM with 32 bits. Compare its line without JIT with the other engines there.
 
 QJS is the fastest engine without cgo in this table for calculations, JSON and clean runtimes. Scripts that mostly call small Go functions are faster with moejs, ekuma, goja or sobek. V8 is more than twice as fast for long calculations, but it needs cgo, and calls between Go and JavaScript and new runtimes take longer.
 
@@ -741,7 +741,7 @@ On ARM with 32 bits, all runtimes of a process share an address space of 2 to 4 
 
 ### Just-in-time compiler
 
-On amd64, and on arm64 with Linux, functions and loops that run often are translated to machine code. Short scripts never start the compiler. Its memory is not part of `MemoryLimit`: it starts with 1 MiB for the code, and needs at most 112 MiB for a runtime. This memory can be written and executed. If the system does not allow that, or if there is no memory left, scripts run without the compiler and have the same results. Set `DisableJIT` to switch it off.
+On amd64 and arm64, functions and loops that run often are translated to machine code. Short scripts never start the compiler. Its memory is not part of `MemoryLimit`: it starts with 1 MiB for the code, and needs at most 112 MiB for a runtime. This memory can be written and executed. If the system does not allow that, or if there is no memory left, scripts run without the compiler and have the same results. Set `DisableJIT` to switch it off.
 
 ## API Reference
 
@@ -803,7 +803,7 @@ type Option struct {
     MemoryLimit        int     // Memory usage limit  
     MaxExecutionTime   int     // Time limit in milliseconds for each call into the runtime
     GCThreshold        int     // GC trigger threshold
-    DisableJIT         bool    // Runs scripts without the just-in-time compiler (only amd64 and Linux on arm64 have one)
+    DisableJIT         bool    // Runs scripts without the just-in-time compiler (ARM with 32 bits has none)
 }
 ```
 

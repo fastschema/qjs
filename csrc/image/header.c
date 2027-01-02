@@ -22,6 +22,19 @@ uint64_t host(int reason, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
   shared->args[2] = c;
   shared->args[3] = d;
   shared->reason = reason;
+#if defined(__aarch64__)
+  /* Go can go on in another thread. */
+  state *s = STATE;
+  if (s->code_writing)
+  {
+    s->code_writing = false;
+    s->code_protect(1);
+    qjs_exit(shared);
+    s->code_protect(0);
+    s->code_writing = true;
+    return shared->args[0];
+  }
+#endif
   qjs_exit(shared);
   return shared->args[0];
 }

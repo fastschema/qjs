@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const hasJIT = runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" && runtime.GOOS == "linux"
+const hasJIT = runtime.GOARCH != "arm"
 
 // withAndWithoutJIT runs a test with the just-in-time compiler, without it, and when the system
 // does not allow memory for machine code.
@@ -46,6 +46,36 @@ func TestJITIsUsed(t *testing.T) {
 
 	assert.Equal(t, "199990000", evalText(t, rt, "{ let s = 0; for (let i = 0; i < 20000; i++) s += i; s }"))
 	assert.Equal(t, hasJIT, rt.CodeSize() > 0)
+}
+
+// The system can allow each thread to either write or run machine code. New threads run what others have compiled,
+// compile more, and use two runtimes in turn.
+func TestJITTwoRuntimesInNewThreads(t *testing.T) {
+	first, second := newTestRuntime(t, qjs.Option{}), newTestRuntime(t, qjs.Option{})
+
+	for i := range 20 {
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+			// The thread ends with the goroutine, so the next one gets another.
+			runtime.LockOSThread()
+
+			code := fmt.Sprintf(`{
+				globalThis.sum ??= (n) => { let s = 0; for (let i = 0; i < n; i++) s += i %% 7; return s };
+				const other%d = (n) => { let s = ""; for (let i = 0; i < n; i++) s = (s + i).slice(-5); return s };
+				sum(20000) + " " + other%d(20000)
+			}`, i, i)
+
+			for range 3 {
+				assert.Equal(t, "59997 19999", evalText(t, first, code))
+				assert.Equal(t, "59997 19999", evalText(t, second, code))
+			}
+		}()
+		<-done
+	}
+
+	assert.Equal(t, hasJIT, first.CodeSize() > 0)
 }
 
 // Each script becomes hot and uses another part of the compiler.
