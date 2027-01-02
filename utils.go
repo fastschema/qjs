@@ -26,7 +26,7 @@ func IsImplementsJSONUnmarshaler(t reflect.Type) bool {
 	return t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType)
 }
 
-// GetGoTypeName creates a descriptive string for complex types.
+// GetGoTypeName creates a descriptive string for complex types. It panics if the input is nil.
 func GetGoTypeName(input any) string {
 	var t reflect.Type
 
@@ -35,6 +35,11 @@ func GetGoTypeName(input any) string {
 		t = v
 	default:
 		t = reflect.TypeOf(v)
+	}
+
+	// An access to nil can crash the process on Windows, see https://go.dev/issue/81238.
+	if t == nil {
+		panic("GetGoTypeName: nil has no type")
 	}
 
 	switch t.Kind() {
