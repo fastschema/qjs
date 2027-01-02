@@ -278,7 +278,7 @@ func (o Option) moduleConfig(sleep sys.Nanosleep) (wazero.ModuleConfig, error) {
 	case o.FS != nil:
 		config = config.WithFSConfig(wazero.NewFSConfig().WithFSMount(o.FS, "/"))
 	case o.CWD != "":
-		config = config.WithFSConfig(wazero.NewFSConfig().WithDirMount(o.CWD, "/"))
+		config = config.WithFSConfig(withLocalFS(o.CWD))
 	}
 
 	if o.ModuleConfig != nil {
