@@ -42,15 +42,29 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 		return nil, err
 	}
 
+	// A function that gets no Value can not keep the arguments.
+	kind := uint64(functionBorrows)
+
+	for i := range fnType.NumIn() {
+		if receivesValue(fnType, i) {
+			kind = 0
+		}
+	}
+
+	returnsError := fnType.NumOut() > 0 && IsImplementError(fnType.Out(fnType.NumOut()-1))
+	isVariadic := fnType.IsVariadic()
+
 	call := func(this *This) (*Value, error) {
 		// Free the arguments that have been converted. The function can keep the others.
-		defer func() {
-			for i, arg := range this.Args() {
-				if !receivesValue(fnType, i) {
-					arg.Free()
+		if kind != functionBorrows {
+			defer func() {
+				for i, arg := range this.Args() {
+					if !receivesValue(fnType, i) {
+						arg.Free()
+					}
 				}
-			}
-		}()
+			}()
+		}
 
 		goArgs, err := JsFuncArgsToGo(this.Args(), fnType)
 		if err != nil {
@@ -58,16 +72,16 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 		}
 
 		var results []reflect.Value
-		if fnType.IsVariadic() {
+		if isVariadic {
 			results = rval.CallSlice(goArgs)
 		} else {
 			results = rval.Call(goArgs)
 		}
 
-		return GoFuncResultToJs(this.context, results)
+		return funcResultsToJs(this.context, results, returnsError)
 	}
 
-	return c.newFunction(&goFunction{call: call, value: v}, 0), nil
+	return c.newFunction(&goFunction{call: call, value: v}, kind), nil
 }
 
 // receivesValue returns true if the function gets the argument as a Value.
@@ -218,6 +232,10 @@ func JsArgToGo(jsArg *Value, argType reflect.Type) (reflect.Value, error) {
 		return handlePointerArgument(jsArg, argType)
 	}
 
+	if simple, ok := jsArg.simpleGoValue(argType); ok {
+		return reflect.ValueOf(simple), nil
+	}
+
 	goZeroVal := CreateNonNilSample(argType)
 
 	goVal, err := ToGoValue(jsArg, goZeroVal)
@@ -256,16 +274,21 @@ func CreateVariadicSlice(jsArgs []*Value, sliceType reflect.Type, fixedArgsCount
 // If last return value is a non-nil error, it's thrown in JS context.
 // The remaining return values are converted to JS value or JS array if there are multiple.
 func GoFuncResultToJs(c *Context, results []reflect.Value) (*Value, error) {
+	return funcResultsToJs(c, results, len(results) > 0 && IsImplementError(results[len(results)-1].Type()))
+}
+
+// funcResultsToJs is GoFuncResultToJs when it is known whether the type of the last result is an error.
+func funcResultsToJs(c *Context, results []reflect.Value, returnsError bool) (*Value, error) {
 	if len(results) == 0 {
 		return nil, nil
 	}
 
-	// Check if last return value is an error
 	lastIdx := len(results) - 1
-	lastResult := results[lastIdx]
 
 	// Last return is error
-	if IsImplementError(lastResult.Type()) {
+	if returnsError {
+		lastResult := results[lastIdx]
+
 		// Last return is non-nil error -> throw in JS context
 		if !lastResult.IsNil() {
 			resultErr, _ := lastResult.Interface().(error)
@@ -282,7 +305,7 @@ func GoFuncResultToJs(c *Context, results []reflect.Value) (*Value, error) {
 
 		// Single remaining value -> return that value
 		if len(remaining) == 1 {
-			return ToJsValue(c, remaining[0].Interface())
+			return reflectedToJs(c, remaining[0])
 		}
 
 		// Multiple remaining values -> return as JS array
@@ -296,7 +319,7 @@ func GoFuncResultToJs(c *Context, results []reflect.Value) (*Value, error) {
 
 	// Single return value -> return that value
 	if len(results) == 1 {
-		return ToJsValue(c, results[0].Interface())
+		return reflectedToJs(c, results[0])
 	}
 
 	// Multiple return values -> return as JS array
@@ -306,4 +329,16 @@ func GoFuncResultToJs(c *Context, results []reflect.Value) (*Value, error) {
 	}
 
 	return ToJsValue(c, jsValues)
+}
+
+// reflectedToJs is ToJsValue for a parameter or a result of a function.
+func reflectedToJs(c *Context, v reflect.Value) (value *Value, err error) {
+	if v.Type() != stringType {
+		return ToJsValue(c, v.Interface())
+	}
+
+	defer recoverFailure(&value, &err)
+
+	// Interface would allocate memory for the string.
+	return c.NewString(v.String()), nil
 }

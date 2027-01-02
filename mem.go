@@ -3,19 +3,19 @@ package qjs
 import (
 	"bytes"
 	"math"
-
-	"github.com/tetratelabs/wazero/api"
 )
 
-// Mem provides a safe interface for WebAssembly memory operations.
-// It wraps the underlying wazero api.Memory with bounds checking and error handling.
+// Mem provides a safe interface for the memory of a runtime.
+// It checks the addresses.
 type Mem struct {
-	mem  api.Memory
+	mem  *memory
 	gate *gate
 }
 
-// Size returns the current size of the WebAssembly memory in bytes.
+// Size returns the current size of the memory in bytes.
 func (m *Mem) Size() uint32 {
+	defer m.hold()()
+
 	return m.mem.Size()
 }
 
@@ -50,7 +50,7 @@ func (m *Mem) UnpackPtr(packedPtr uint64) (uint32, uint32) {
 	return addr, size
 }
 
-// Read extracts bytes from WebAssembly memory at the specified address.
+// Read extracts bytes from memory at the specified address.
 // Performs comprehensive validation and bounds checking.
 // The bytes are not a copy: they are only valid until the runtime is used again.
 func (m *Mem) Read(addr uint32, size uint64) ([]byte, error) {
@@ -69,7 +69,7 @@ func (m *Mem) MustRead(addr uint32, size uint64) []byte {
 	return buf
 }
 
-// Write copies the contents of byte slice b to WebAssembly memory starting at the given address.
+// Write copies the contents of byte slice b to memory starting at the given address.
 // Uses Read to validate address and bounds before writing.
 func (m *Mem) Write(addr uint32, b []byte) error {
 	defer m.hold()()
@@ -93,7 +93,7 @@ func (m *Mem) MustWrite(addr uint32, b []byte) {
 	}
 }
 
-// ReadUint8 reads a single byte from WebAssembly memory at the specified address.
+// ReadUint8 reads a single byte from memory at the specified address.
 func (m *Mem) ReadUint8(ptr uint32) (uint8, error) {
 	err := m.validatePointer(ptr)
 	if err != nil {
@@ -110,7 +110,7 @@ func (m *Mem) ReadUint8(ptr uint32) (uint8, error) {
 	return data[0], nil
 }
 
-// ReadUint32 reads a 32-bit unsigned integer from WebAssembly memory at the specified address.
+// ReadUint32 reads a 32-bit unsigned integer from memory at the specified address.
 func (m *Mem) ReadUint32(ptr uint32) (uint32, error) {
 	err := m.validatePointer(ptr)
 	if err != nil {
@@ -119,7 +119,7 @@ func (m *Mem) ReadUint32(ptr uint32) (uint32, error) {
 
 	defer m.hold()()
 
-	v, ok := m.mem.ReadUint32Le(ptr)
+	v, ok := m.mem.ReadUint32(ptr)
 	if !ok {
 		return 0, ErrIndexOutOfRange
 	}
@@ -127,7 +127,7 @@ func (m *Mem) ReadUint32(ptr uint32) (uint32, error) {
 	return v, nil
 }
 
-// ReadUint64 reads a 64-bit unsigned integer from WebAssembly memory at the specified address.
+// ReadUint64 reads a 64-bit unsigned integer from memory at the specified address.
 func (m *Mem) ReadUint64(ptr uint32) (uint64, error) {
 	err := m.validatePointer(ptr)
 	if err != nil {
@@ -136,7 +136,7 @@ func (m *Mem) ReadUint64(ptr uint32) (uint64, error) {
 
 	defer m.hold()()
 
-	v, ok := m.mem.ReadUint64Le(ptr)
+	v, ok := m.mem.ReadUint64(ptr)
 	if !ok {
 		return 0, ErrIndexOutOfRange
 	}
@@ -144,7 +144,7 @@ func (m *Mem) ReadUint64(ptr uint32) (uint64, error) {
 	return v, nil
 }
 
-// ReadFloat64 reads a 64-bit floating point number from WebAssembly memory at the specified address.
+// ReadFloat64 reads a 64-bit floating point number from memory at the specified address.
 func (m *Mem) ReadFloat64(ptr uint32) (float64, error) {
 	uint64Val, err := m.ReadUint64(ptr)
 	if err != nil {
@@ -154,7 +154,7 @@ func (m *Mem) ReadFloat64(ptr uint32) (float64, error) {
 	return math.Float64frombits(uint64Val), nil
 }
 
-// WriteUint8 writes a single byte to WebAssembly memory at the specified address.
+// WriteUint8 writes a single byte to memory at the specified address.
 func (m *Mem) WriteUint8(ptr uint32, v uint8) error {
 	err := m.validatePointer(ptr)
 	if err != nil {
@@ -163,14 +163,17 @@ func (m *Mem) WriteUint8(ptr uint32, v uint8) error {
 
 	defer m.hold()()
 
-	if ok := m.mem.Write(ptr, []byte{v}); !ok {
+	data, ok := m.mem.Read(ptr, 1)
+	if !ok {
 		return ErrIndexOutOfRange
 	}
+
+	data[0] = v
 
 	return nil
 }
 
-// WriteUint32 writes a 32-bit unsigned integer to WebAssembly memory at the specified address.
+// WriteUint32 writes a 32-bit unsigned integer to memory at the specified address.
 func (m *Mem) WriteUint32(ptr uint32, v uint32) error {
 	err := m.validatePointer(ptr)
 	if err != nil {
@@ -179,14 +182,16 @@ func (m *Mem) WriteUint32(ptr uint32, v uint32) error {
 
 	defer m.hold()()
 
-	if ok := m.mem.WriteUint32Le(ptr, v); !ok {
+	m.mem.exposed = true
+
+	if ok := m.mem.WriteUint32(ptr, v); !ok {
 		return ErrIndexOutOfRange
 	}
 
 	return nil
 }
 
-// WriteUint64 writes a 64-bit unsigned integer to WebAssembly memory at the specified address.
+// WriteUint64 writes a 64-bit unsigned integer to memory at the specified address.
 func (m *Mem) WriteUint64(ptr uint32, v uint64) error {
 	err := m.validatePointer(ptr)
 	if err != nil {
@@ -195,19 +200,21 @@ func (m *Mem) WriteUint64(ptr uint32, v uint64) error {
 
 	defer m.hold()()
 
-	if ok := m.mem.WriteUint64Le(ptr, v); !ok {
+	m.mem.exposed = true
+
+	if ok := m.mem.WriteUint64(ptr, v); !ok {
 		return ErrIndexOutOfRange
 	}
 
 	return nil
 }
 
-// WriteFloat64 writes a 64-bit floating point number to WebAssembly memory at the specified address.
+// WriteFloat64 writes a 64-bit floating point number to memory at the specified address.
 func (m *Mem) WriteFloat64(ptr uint32, v float64) error {
 	return m.WriteUint64(ptr, math.Float64bits(v))
 }
 
-// ReadString reads a null-terminated string from WebAssembly memory starting at the given address.
+// ReadString reads a null-terminated string from memory starting at the given address.
 // It reads up to maxlen bytes and returns the string without the null terminator.
 func (m *Mem) ReadString(addr, maxlen uint32) (string, error) {
 	err := m.validatePointer(addr)
@@ -237,7 +244,7 @@ func (m *Mem) ReadString(addr, maxlen uint32) (string, error) {
 	return string(str), nil
 }
 
-// WriteString writes a null-terminated string to WebAssembly memory.
+// WriteString writes a null-terminated string to memory.
 // It copies the string content to the specified memory address and appends a null terminator.
 func (m *Mem) WriteString(ptr uint32, s string) error {
 	size := uint64(len(s) + 1) // +1 for null terminator
@@ -336,6 +343,8 @@ func (m *Mem) read(addr uint32, size uint64) ([]byte, error) {
 	if !ok {
 		return nil, ErrIndexOutOfRange
 	}
+
+	m.mem.exposed = true
 
 	return buf, nil
 }

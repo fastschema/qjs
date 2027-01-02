@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"unsafe"
 )
 
 func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
@@ -22,12 +23,9 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 		return nil, err
 	}
 
-	evalOptions := option.Handle()
-	defer option.Free()
+	option.useCache()
 
-	value, err = c.callJS("QJS_Load", c.Raw(), evalOptions)
-
-	return value, c.explainLoadError(err)
+	return option.run("QJS_Load")
 }
 
 func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
@@ -42,12 +40,75 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 		return nil, err
 	}
 
-	evalOptions := option.Handle()
-	defer option.Free()
+	option.useCache()
 
-	value, err = c.callJS("QJS_Eval", c.Raw(), evalOptions)
+	return option.run("QJS_Eval")
+}
 
-	return value, c.explainLoadError(err)
+// run evaluates the code, or uses a copy of what is known to be the result.
+func (o *EvalOption) run(name string) (*Value, error) {
+	raw, exception := o.evaluate(name)
+	if exception != nil {
+		return nil, o.c.explainLoadError(exception.takeException())
+	}
+
+	value, err := o.c.checkResult(raw)
+
+	return value, o.c.explainLoadError(err)
+}
+
+func (o *EvalOption) evaluate(name string) (raw uint64, exception *Value) {
+	r := o.c.runtime
+
+	r.begin()
+	defer r.end()
+
+	return o.evaluateOnce(name)
+}
+
+// evaluateHeld runs the code. No other goroutine can use the runtime meanwhile, unless the code waits.
+func (o *EvalOption) evaluateHeld(name string) (raw uint64, exception *Value) {
+	r := o.c.runtime
+	file := r.copyHeld(o.file)
+
+	var code, bytecode, sharedID, wantBytecode, copied uint64
+
+	size := o.bytecodeLen
+
+	if o.hasCode && o.shared == nil {
+		copied = r.copyHeld(o.code)
+		code = copied
+	}
+
+	switch {
+	case o.shared != nil:
+		// The registry keeps the bytecode in memory until QuickJS releases the ID.
+		sharedID = r.registry.Register(o.shared)
+		bytecode = uint64(uintptr(unsafe.Pointer(&o.shared.bytecode[0])))
+		size = len(o.shared.bytecode)
+	case len(o.bytecode) != 0:
+		bytecode = r.copyHeld(unsafe.String(&o.bytecode[0], len(o.bytecode)))
+	case o.unshared != nil:
+		wantBytecode = 1
+	}
+
+	option := r.exec("QJS_CreateEvalOption", code, uint64(len(o.code)), bytecode, uint64(size), file, o.flags,
+		sharedID, wantBytecode)
+
+	if raw = r.exec(name, r.context.handle.raw, option); isExceptionRaw(raw) {
+		exception = r.exceptionHeld()
+	}
+
+	o.updateCache(option)
+	r.exec("QJS_FreeEvalOption", r.context.handle.raw, option)
+	r.freeMemoryHeld(file)
+	r.freeMemoryHeld(copied)
+
+	if o.shared == nil {
+		r.freeMemoryHeld(bytecode)
+	}
+
+	return raw, exception
 }
 
 func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err error) {

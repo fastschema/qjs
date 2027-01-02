@@ -53,6 +53,55 @@ jobs:
           flags: unittests
           slug: fastschema/qjs
 
+  # The race detector does not support all of these platforms.
+  platforms:
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-24.04-arm, windows-11-arm, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Test
+        run: go test ./... -count=1 -timeout 20m
+
+  # There are no runners for ARM with 32 bits.
+  arm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-user-binfmt
+      - name: Test
+        run: go test . -count=1 -timeout 40m
+        env:
+          GOARCH: arm
+          GOARM: '7'
+          CGO_ENABLED: '0'
+
+  # QuickJS has no machine code for these platforms, but programs that use qjs must compile.
+  unsupported:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Build
+        run: |
+          GOOS=linux GOARCH=386 go vet .
+          GOOS=linux GOARCH=riscv64 go vet .
+          GOOS=freebsd GOARCH=amd64 go vet .
+          GOOS=js GOARCH=wasm go vet .
+
   # Use qjs from another module with the oldest supported version of Go.
   consumer:
     runs-on: ubuntu-latest
@@ -66,25 +115,22 @@ jobs:
         run: go run .
         working-directory: testdata/consumer
 
-  # qjs.wasm is committed, so check that it was built from the sources.
-  wasm:
-    runs-on: ubuntu-22.04
+  # The machine code is committed, so check that it was built from the sources.
+  native:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - name: Install WASI SDK and Binaryen
+      - name: Install Zig
         run: |
-          sudo apt-get update
-          sudo apt-get install -y binaryen=105-1
-          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-21/wasi-sdk-21.0-linux.tar.gz
-          echo "$WASI_SDK_SHA256  wasi-sdk.tar.gz" | sha256sum -c
-          sudo mkdir -p /opt/wasi-sdk
-          sudo tar -xzf wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components=1
-          rm wasi-sdk.tar.gz
+          curl -sSfL -o zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/zig"
+          tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
+          rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
         env:
-          WASI_SDK_SHA256: f2fe0723b337c484556b19d64c0f6c6044827014bfcd403d00951c65a86cfa26
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
       - name: Build
         run: make build
-      - name: Compare with the committed file
-        run: git diff --exit-code --stat -- qjs.wasm
+      - name: Compare with the committed files
+        run: git diff --exit-code --stat -- '*.bin'

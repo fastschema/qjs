@@ -75,7 +75,7 @@ func (a Atom) Free() {
 }
 
 func (a Atom) String() string {
-	return a.context.stringOf("QJS_AtomToCString", a.Raw())
+	return a.context.stringOf("QJS_TextOfAtom", a.Raw())
 }
 
 func (a Atom) ToValue() *Value {
@@ -204,7 +204,7 @@ func (v *Value) GetPropertyStr(name string) *Value {
 
 	raw := v.context.runtime.callWithString("QJS_GetPropertyStrLen", 2, name, v.Ctx(), v.Raw())
 
-	return v.context.NewValue(NewHandle(v.context.runtime, raw))
+	return v.context.newValue(raw)
 }
 
 // SetPropertyStr sets the value of the property with the given name.
@@ -309,18 +309,18 @@ func (v *Value) ByteLen() int64 {
 func (v *Value) ToByteArray() []byte {
 	defer runtime.KeepAlive(v)
 
-	data, exception := v.context.runtime.callString("QJS_GetArrayBuffer", v.Ctx(), v.Raw())
+	data, exception := v.context.runtime.callBytes("QJS_GetArrayBuffer", v.Ctx(), v.Raw())
 	if exception != nil {
 		exception.Free()
 
 		return nil
 	}
 
-	if data == "" {
+	if len(data) == 0 {
 		return nil
 	}
 
-	return []byte(data)
+	return data
 }
 
 // Exception returns the value as an error, with the stack if it has one.
@@ -538,7 +538,7 @@ func (v *Value) Bytes() []byte {
 func (v *Value) String() string {
 	defer runtime.KeepAlive(v)
 
-	return v.context.stringOf("QJS_ToDisplayString", v.Raw())
+	return v.context.stringOf("QJS_Text", v.Raw())
 }
 
 // JSONStringify returns the JSON string representation of the value.
@@ -546,7 +546,7 @@ func (v *Value) JSONStringify() (_ string, err error) {
 	defer recoverFailure(nil, &err)
 	defer runtime.KeepAlive(v)
 
-	text, exception := v.context.runtime.callString("QJS_JSONStringify", v.Ctx(), v.Raw())
+	text, exception := v.context.runtime.callText("QJS_TextOfJSON", v.Ctx(), v.Raw())
 	if exception != nil {
 		defer exception.Free()
 
@@ -581,26 +581,48 @@ func (v *Value) DateTime(tzs ...string) *time.Time {
 
 // Bool returns the boolean value of the value.
 func (v *Value) Bool() bool {
+	if number, ok := v.smallInt(); ok {
+		return number != 0
+	}
+
 	return v.Call("JS_ToBool", v.Ctx(), v.Raw()).handle.Bool()
 }
 
 // Int32 returns the int32 value of the value.
 // in c int is 32 bit, but in go it is depends on the architecture.
 func (v *Value) Int32() int32 {
+	if number, ok := v.smallInt(); ok {
+		return number
+	}
+
 	return v.Call("QJS_ToInt32", v.Ctx(), v.Raw()).handle.Int32()
 }
 
 func (v *Value) Int64() int64 {
+	if number, ok := v.smallInt(); ok {
+		return int64(number)
+	}
+
 	return v.Call("QJS_ToInt64", v.Ctx(), v.Raw()).handle.Int64()
 }
 
 // Uint32 returns the uint32 value of the value.
 func (v *Value) Uint32() uint32 {
+	if number, ok := v.smallInt(); ok {
+		return uint32(number)
+	}
+
 	return v.Call("QJS_ToUint32", v.Ctx(), v.Raw()).handle.Uint32()
 }
 
 // Float64 returns the float64 value of the value.
 func (v *Value) Float64() float64 {
+	if tag := rawTag(v.Raw()); tag == tagFloat64 || tag == tagInt || tag == tagBool {
+		v.smallInt() // checks the runtime
+
+		return rawNumber(v.Raw())
+	}
+
 	return v.Call("QJS_ToFloat64", v.Ctx(), v.Raw()).handle.Float64()
 }
 
@@ -658,7 +680,5 @@ func (v *Value) CallConstructor(args ...*Value) *Value {
 	argc, argvPtr := createJsCallArgs(v.context, args...)
 	defer v.context.FreeHandle(argvPtr)
 
-	jsCallArgs := []uint64{v.Ctx(), v.Raw(), argc, argvPtr}
-
-	return v.Call("JS_CallConstructor", jsCallArgs...)
+	return v.Call("JS_CallConstructor", v.Ctx(), v.Raw(), argc, argvPtr)
 }

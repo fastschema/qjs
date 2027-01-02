@@ -9,16 +9,18 @@ import (
 )
 
 // Handle represents a reference to a QuickJS value.
-// It manages raw pointer values from WebAssembly memory and provides safe
+// It manages raw pointer values from the memory of the runtime and provides safe
 // type conversion methods with proper resource management.
 type Handle struct {
 	raw     uint64
 	runtime *Runtime
 	freed   int32 // atomic flag to prevent double-free
+	// managed is true if the value is freed when Go does not use it any more.
+	managed bool
 }
 
 // unreachableValues collects values that the garbage collector found. They are freed
-// later, because only one goroutine at a time can use the WASM instance.
+// later, because only one goroutine at a time can use the instance.
 type unreachableValues struct {
 	mu     sync.Mutex
 	raws   []uint64
@@ -55,7 +57,7 @@ func (r *Runtime) freeUnreachableHeld() {
 	}
 
 	for _, raw := range r.unreachable.take() {
-		r.exec("QJS_FreeValue", r.context.handle.raw, raw)
+		r.run(r.instance.image.freeValue, r.context.handle.raw, raw)
 	}
 }
 
@@ -127,45 +129,14 @@ type Float interface {
 	~float32 | ~float64
 }
 
-// ConvertToSigned performs safe conversion to signed integer types with bounds checking.
+// ConvertToSigned converts the raw value to a signed integer. It takes the lowest bits of the value,
+// and the highest one of them is the sign.
 func ConvertToSigned[T Signed](h *Handle) T {
 	if h == nil || h.IsFreed() {
 		return T(0)
 	}
 
-	// For signed integers, we need to handle sign extension properly
-	// WebAssembly returns values as uint64, but they may represent signed values
-	var result T
-
-	switch any(result).(type) {
-	case int8:
-		// Extract lower 8 bits and sign extend
-		val := int8(uint8(h.raw))
-		result = T(val)
-	case int16:
-		// Extract lower 16 bits and sign extend
-		val := int16(uint16(h.raw))
-		result = T(val)
-	case int32:
-		// Extract lower 32 bits and sign extend
-		val := int32(uint32(h.raw))
-		result = T(val)
-	case int64:
-		// For int64, direct cast is appropriate
-		result = T(int64(h.raw))
-	case int:
-		// For int (platform dependent), handle like int32 or int64 based on size
-		if Is32BitPlatform() {
-			result = T(int32(uint32(h.raw)))
-		} else {
-			result = T(int64(h.raw))
-		}
-	default:
-		// Fallback for any other signed integer types
-		result = T(h.raw)
-	}
-
-	return result
+	return T(h.raw)
 }
 
 // ConvertToUnsigned performs safe conversion to unsigned integer types with bounds checking.
@@ -256,7 +227,7 @@ func (h *Handle) Bytes() []byte {
 	// Ensure we free the address after reading
 	defer h.runtime.FreeHandle(uint64(addr))
 
-	// Read from WebAssembly memory
+	// Read from memory
 	data := h.runtime.mem.MustRead(addr, uint64(size))
 
 	// Create a copy to ensure the returned slice is safe to use
@@ -268,8 +239,8 @@ func (h *Handle) Bytes() []byte {
 
 // disown is called when QuickJS takes ownership of the value.
 func (h *Handle) disown() {
-	if h != nil && isRefCounted(h.raw) {
-		runtime.SetFinalizer(h, nil)
+	if h != nil {
+		h.managed = false
 	}
 }
 
@@ -279,15 +250,22 @@ func newManagedHandle(r *Runtime, raw uint64) *Handle {
 	handle := NewHandle(r, raw)
 
 	if isRefCounted(raw) {
-		runtime.SetFinalizer(handle, func(h *Handle) {
-			if h.raw != 0 && h.runtime.failure.Load() == nil {
-				h.runtime.unreachable.add(h.raw)
-			}
-		})
+		handle.managed = true
+		runtime.SetFinalizer(handle, (*Handle).freeUnreachable)
 	}
 
 	return handle
 }
+
+// freeUnreachable is called when Go does not use the value any more.
+func (h *Handle) freeUnreachable() {
+	if h.mustFree() && h.runtime.failure.Load() == nil {
+		h.runtime.unreachable.add(h.raw)
+	}
+}
+
+// mustFree returns true if the value is managed and was not freed yet.
+func (h *Handle) mustFree() bool { return h.managed && isRefCounted(h.raw) }
 
 // accepts returns false if one of the values points into the memory of another runtime.
 // Numbers, booleans, null and undefined can be used with any runtime.

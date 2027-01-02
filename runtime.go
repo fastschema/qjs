@@ -1,54 +1,41 @@
 package qjs
 
 import (
-	_ "embed"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
-
-	"github.com/tetratelabs/wazero/api"
 )
 
-//go:embed qjs.wasm
-var wasmBytes []byte
-
-// Runtime wraps a QuickJS WebAssembly runtime with memory management.
+// Runtime wraps a QuickJS runtime with memory management.
 type Runtime struct {
 	instance *instance
-	malloc   api.Function
-	free     api.Function
 	mem      *Mem
 	option   Option
 	handle   *Handle
 	context  *Context
 	registry *ProxyRegistry
 
-	// host is only set when no other runtime uses it.
-	host *host
-	// snapshot is set when the runtime was created from it.
-	snapshot *Snapshot
-
-	// deadlinePtr is the address of the execution deadline in WASM memory.
+	// deadlinePtr is the address of the execution deadline in the memory of the runtime.
 	// It is 0 when there is no execution time limit.
 	deadlinePtr uint32
-	// gate controls which goroutine can use the WASM instance.
+	// gate controls which goroutine can use the instance.
 	gate *gate
-	// functions holds the WASM functions for each level of nested calls. A function
-	// must not be called again while it runs.
-	functions []map[string]api.Function
+	// calls has memory for the values that Go functions get.
+	calls goCalls
+	// history identifies what the runtime has done so far.
+	history history
 	// unreachable holds the values that the garbage collector found.
 	unreachable unreachableValues
-	// collectedSize is the size of the WASM memory at the last garbage collection
+	// collectedSize is the size of the memory at the last garbage collection
 	// that collectArguments has started.
 	collectedSize uint32
 	// failure is the error that made the runtime unusable.
 	failure atomic.Pointer[error]
 }
 
-// newRuntime creates a runtime that has no instance yet. If registryID is 0, the
-// context gets a new ID.
-func newRuntime(option Option, registryID uint64) *Runtime {
+// newRuntime creates a runtime that has no instance yet.
+func newRuntime(option Option) *Runtime {
 	registry := NewProxyRegistry()
 	r := &Runtime{
 		option:   option,
@@ -58,12 +45,7 @@ func newRuntime(option Option, registryID uint64) *Runtime {
 	}
 	r.context.runtime = r
 	registry.context = r.context
-
-	if registryID == 0 {
-		registryID = registry.Register(r.context)
-	}
-
-	r.context.registryID = registryID
+	r.context.registryID = registry.Register(r.context)
 
 	return r
 }
@@ -75,27 +57,8 @@ func New(options ...Option) (r *Runtime, err error) {
 		return nil, fmt.Errorf("failed to get runtime options: %w", err)
 	}
 
-	h, private, err := hostFor(option)
-	if err != nil {
+	if r, err = createRuntime(option); err != nil {
 		return nil, fmt.Errorf("failed to create QJS runtime: %w", err)
-	}
-
-	if base := h.baseSnapshot(option, private); base != nil {
-		r, err = base.newRuntime(option, 0)
-	} else {
-		r, err = h.newRuntime(option)
-	}
-
-	if err != nil {
-		if private {
-			h.close()
-		}
-
-		return nil, fmt.Errorf("failed to create QJS runtime: %w", err)
-	}
-
-	if private {
-		r.host = h
 	}
 
 	if option.ModuleLoader == nil {
@@ -116,27 +79,42 @@ func New(options ...Option) (r *Runtime, err error) {
 	return r, nil
 }
 
-// newRuntime creates a runtime without a snapshot.
-func (h *host) newRuntime(option Option) (_ *Runtime, err error) {
-	r := newRuntime(option, 0)
-	if err := h.instantiate(r, 0); err != nil {
+// createRuntime creates a runtime without a module loader.
+func createRuntime(option Option) (_ *Runtime, err error) {
+	r := newRuntime(option)
+	// The calls that create a runtime are always the same.
+	r.history.stopped.Store(true)
+
+	if r.instance, err = newInstance(r); err != nil {
 		return nil, err
 	}
 
 	defer r.closeAfterFailure(&err)
 
 	r.useInstance()
-	r.setState(
-		r.call(
-			"New_QJS",
-			uint64(option.MemoryLimit),
-			uint64(option.MaxStackSize),
-			uint64(option.MaxExecutionTime),
-			uint64(option.GCThreshold),
-		),
-		0,
-		0,
+
+	if current := templates.ready.Load(); current != nil {
+		current.copyTo(r.instance)
+		r.setState(current.state)
+	} else {
+		state := r.createState()
+		r.setState(state)
+		templates.learn(r.instance, state)
+	}
+
+	started := r.call(
+		"QJS_Start",
+		r.handle.raw,
+		uint64(option.MemoryLimit),
+		uint64(option.MaxStackSize),
+		uint64(option.MaxExecutionTime),
+		uint64(option.GCThreshold),
 	)
+	if started == 0 {
+		return nil, errNotInitialized
+	}
+
+	r.history.start(&option)
 
 	return r, nil
 }
@@ -160,14 +138,14 @@ func (r *Runtime) FreeQJSRuntime() {
 	r.freeHeld()
 }
 
-// IsUsable returns false when the runtime is closed or when a call into the WASM
-// module was aborted, for example because its context was done. The state of
-// QuickJS is unknown after that, so such a runtime can only be closed.
+// IsUsable returns false when the runtime is closed or when a call into QuickJS was
+// aborted, for example because its context was done. The state of QuickJS is unknown
+// after that, so such a runtime can only be closed.
 func (r *Runtime) IsUsable() bool {
 	return r != nil && r.failure.Load() == nil
 }
 
-// Mem returns the WebAssembly memory interface for this runtime.
+// Mem returns the memory of this runtime.
 func (r *Runtime) Mem() *Mem {
 	return r.mem
 }
@@ -196,23 +174,15 @@ func (r *Runtime) Close() {
 
 			// Freeing each value takes time and is not needed, because the memory is
 			// released as a whole. Only the output of scripts must be written.
-			if r.instance.module.ExportedFunction("QJS_EndCopy") != nil {
-				r.exec("QJS_EndCopy")
-				r.failure.CompareAndSwap(nil, &errClosedRuntime)
-
-				return
-			}
-
-			r.freeHeld()
+			r.exec("QJS_Flush")
+			r.failure.CompareAndSwap(nil, &errClosedRuntime)
 		}()
 	}
 
 	if r.instance != nil {
+		// Go code can still have a reference to the memory.
+		r.mem.mem = &memory{}
 		r.instance.close()
-	}
-
-	if r.host != nil {
-		r.host.close()
 	}
 
 	r.release()
@@ -238,12 +208,12 @@ func (r *Runtime) Context() *Context {
 	return r.context
 }
 
-// Call invokes a WebAssembly function by name with the given arguments.
+// Call invokes a C function by name with the given arguments.
 func (r *Runtime) Call(name string, args ...uint64) *Handle {
 	return NewHandle(r, r.call(name, args...))
 }
 
-// CallUnPack calls a WebAssembly function, unpacks the returned pointer and
+// CallUnPack calls a C function, unpacks the returned pointer and
 // releases it. It must not be used when the pointer also owns the data.
 func (r *Runtime) CallUnPack(name string, args ...uint64) (uint32, uint32) {
 	result := r.Call(name, args...)
@@ -252,7 +222,7 @@ func (r *Runtime) CallUnPack(name string, args ...uint64) (uint32, uint32) {
 	return r.mem.UnpackPtr(result.raw)
 }
 
-// Malloc allocates memory in the WebAssembly linear memory and return a pointer to it.
+// Malloc allocates memory in the memory of the runtime and returns a pointer to it.
 func (r *Runtime) Malloc(size uint64) uint64 {
 	r.begin()
 	defer r.end()
@@ -260,7 +230,7 @@ func (r *Runtime) Malloc(size uint64) uint64 {
 	return r.mallocHeld(size)
 }
 
-// FreeHandle releases memory allocated in WebAssembly linear memory.
+// FreeHandle releases memory allocated in the memory of the runtime.
 func (r *Runtime) FreeHandle(ptr uint64) {
 	// The whole memory is released when a failed runtime is closed.
 	if r.failure.Load() != nil {
@@ -283,10 +253,10 @@ func (r *Runtime) FreeJsValue(val uint64) {
 	}
 	defer r.end()
 
-	r.exec("QJS_FreeValue", r.context.Raw(), val)
+	r.run(r.instance.image.freeValue, r.context.Raw(), val)
 }
 
-// NewBytesHandle creates a handle for byte data in WebAssembly memory.
+// NewBytesHandle creates a handle for byte data in memory.
 func (r *Runtime) NewBytesHandle(b []byte) *Handle {
 	if len(b) == 0 {
 		return nil
@@ -320,37 +290,39 @@ func (r *Runtime) closeAfterFailure(err *error) {
 
 // useInstance prepares calls of the functions of the instance.
 func (r *Runtime) useInstance() {
-	inst := r.instance
-	if inst.malloc == nil {
-		inst.malloc = inst.module.ExportedFunction("malloc")
-		inst.free = inst.module.ExportedFunction("free")
-	}
-
-	r.malloc = inst.malloc
-	r.free = inst.free
-	r.functions = inst.functions
-	r.mem = &Mem{mem: r.instance.module.Memory(), gate: r.gate}
+	r.mem = &Mem{mem: r.instance.memory, gate: r.gate}
 }
 
-// setState sets the addresses of the QuickJS runtime and its context, and the global
-// object. The last two are read from the runtime if they are 0.
-func (r *Runtime) setState(handle, context, global uint64) {
+// runtimeState has the values of QuickJS that Go keeps. They are the same in each copy of a runtime.
+type runtimeState struct {
+	runtime, context, global uint64
+	deadlinePtr              uint32
+}
+
+// createState creates the QuickJS runtime.
+func (r *Runtime) createState() runtimeState {
+	handle := r.call("New_QJS")
 	if handle == 0 {
 		panic(errNotInitialized)
 	}
 
-	r.handle = NewHandle(r, handle)
+	context := r.call("QJS_GetContext", handle)
 
-	if context == 0 {
-		context = r.call("QJS_GetContext", handle)
-		global = r.call("JS_GetGlobalObject", context)
+	return runtimeState{
+		runtime:     handle,
+		context:     context,
+		global:      r.call("JS_GetGlobalObject", context),
+		deadlinePtr: uint32(r.call("QJS_ExecDeadline")),
 	}
+}
 
-	r.context.handle = NewHandle(r, context)
-	r.context.global = r.context.NewValue(NewHandle(r, global))
+func (r *Runtime) setState(state runtimeState) {
+	r.handle = NewHandle(r, state.runtime)
+	r.context.handle = NewHandle(r, state.context)
+	r.context.global = r.context.NewValue(NewHandle(r, state.global))
 
 	if r.option.MaxExecutionTime > 0 {
-		r.deadlinePtr = uint32(r.call("QJS_ExecDeadline"))
+		r.deadlinePtr = state.deadlinePtr
 	}
 }
 
@@ -361,10 +333,6 @@ func (r *Runtime) release() {
 
 	r.context = nil
 	r.instance = nil
-	r.host = nil
-	r.functions = nil
-	r.malloc = nil
-	r.free = nil
 	r.mem = nil
 }
 
@@ -380,7 +348,7 @@ func (r *Runtime) fail(message string, cause error) error {
 	return err
 }
 
-// recoverFailure turns the panic of a failed WASM call into an error.
+// recoverFailure turns the panic of a failed call into an error.
 // Other panics are passed on.
 func recoverFailure(value **Value, err *error) {
 	switch r := recover().(type) {
@@ -407,8 +375,6 @@ type Pool struct {
 	option     Option
 	setupFuncs []func(*Runtime) error
 	mu         sync.Mutex
-	// snapshot is not nil if the runtimes are recycled after each use.
-	snapshot *Snapshot
 }
 
 // NewPool creates a new runtime pool with the specified size and configuration.
@@ -437,14 +403,9 @@ func (p *Pool) Get() (*Runtime, error) {
 	// Try to get from pool first
 	select {
 	case rt := <-p.pools:
-		return p.prepareRuntimeForUse(rt)
+		return rt, nil
 	// Pool is empty, need to create new runtime
 	default:
-	}
-
-	// Copies are created quickly, and can be created at the same time.
-	if p.snapshot != nil {
-		return p.createNewRuntime()
 	}
 
 	// Double-check with lock to avoid race conditions
@@ -453,7 +414,7 @@ func (p *Pool) Get() (*Runtime, error) {
 
 	select {
 	case rt := <-p.pools:
-		return p.prepareRuntimeForUse(rt)
+		return rt, nil
 	default:
 		return p.createNewRuntime()
 	}
@@ -472,16 +433,6 @@ func (p *Pool) Put(rt *Runtime) {
 		return
 	}
 
-	if p.snapshot != nil {
-		var err error
-		if rt, err = p.snapshot.Recycle(rt); err != nil {
-			return
-		}
-	}
-
-	// Update stack top before returning to pool
-	rt.Call("QJS_UpdateStackTop", rt.handle.raw)
-
 	select {
 	case p.pools <- rt:
 		// Successfully returned to pool
@@ -491,42 +442,13 @@ func (p *Pool) Put(rt *Runtime) {
 	}
 }
 
-// prepareRuntimeForUse prepares a pooled runtime for use.
-func (p *Pool) prepareRuntimeForUse(rt *Runtime) (*Runtime, error) {
-	if rt.IsUsable() {
-		rt.Call("QJS_UpdateStackTop", rt.handle.raw)
-	}
-
-	// A recycled runtime does not have the changes of the setup functions.
-	if p.snapshot != nil {
-		return p.setup(rt)
-	}
-
-	return rt, nil
-}
-
 // createNewRuntime creates a new runtime with setup functions applied.
 func (p *Pool) createNewRuntime() (*Runtime, error) {
-	var (
-		rt  *Runtime
-		err error
-	)
-
-	if p.snapshot != nil {
-		rt, err = p.snapshot.New()
-	} else {
-		rt, err = New(p.option)
-	}
-
+	rt, err := New(p.option)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create new runtime: %w", err)
 	}
 
-	return p.setup(rt)
-}
-
-// setup applies the setup functions. It closes the runtime when one of them fails.
-func (p *Pool) setup(rt *Runtime) (*Runtime, error) {
 	for i, setupFunc := range p.setupFuncs {
 		err := setupFunc(rt)
 		if err != nil {

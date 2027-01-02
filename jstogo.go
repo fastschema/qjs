@@ -47,6 +47,29 @@ func toGoValue[T any](
 	}
 	defer tracker.leave()
 
+	target := reflect.TypeOf(sample)
+
+	if goVal, ok := input.simpleGoValue(target); ok {
+		v, _ = goVal.(T)
+
+		return v, nil
+	}
+
+	if rawTag(input.Raw()) == tagObject {
+		goVal, err := unpackJsValue(tracker, input, target)
+		if err == nil {
+			v, _ = goVal.(T)
+
+			return v, nil
+		}
+
+		if !errors.Is(err, errNotPacked) {
+			tracker.failed = tracker.failed || target == nil
+
+			return processTempValue("ToGoValue", nil, err, sample)
+		}
+	}
+
 	temp, err := convertJsValue(tracker, input, sample)
 
 	return processTempValue("ToGoValue", temp, err, sample)
@@ -581,24 +604,9 @@ func setFieldWithJSONUnmarshaler(
 		return newJsStringifyErr("object/map field "+fieldInfo.field.Name, err)
 	}
 
-	var (
-		unmarshaler      json.Unmarshaler
-		unmarshalerValue reflect.Value
-	)
-
-	if fieldType.Kind() == reflect.Pointer {
-		unmarshaler, _ = reflect.New(fieldType.Elem()).Interface().(json.Unmarshaler)
-		unmarshalerValue = reflect.ValueOf(unmarshaler)
-	} else {
-		unmarshaler, _ = reflect.New(fieldType).Interface().(json.Unmarshaler)
-		unmarshalerValue = reflect.ValueOf(unmarshaler).Elem()
-	}
-
-	if err := unmarshaler.UnmarshalJSON([]byte(jsonStr)); err != nil {
+	if err := unmarshalField(fieldValue, fieldType, jsonStr); err != nil {
 		return fmt.Errorf("cannot unmarshal json: %w, %s=%s", err, fieldInfo.field.Name, jsonStr)
 	}
-
-	fieldValue.Set(unmarshalerValue)
 
 	return nil
 }
@@ -760,15 +768,16 @@ func createJsFunctionHandler(
 	}
 
 	jsArgs, err := convertArgsToJS(ctx, fnType, args, results)
-	if err != nil {
-		return results
-	}
 
 	defer func() {
 		for _, arg := range jsArgs {
 			arg.Free()
 		}
 	}()
+
+	if err != nil {
+		return results
+	}
 
 	jsResult, err := ctx.Invoke(input, ctx.Global(), jsArgs...)
 	if err != nil {
@@ -784,7 +793,8 @@ func createJsFunctionHandler(
 	return handleJsFunctionResult(jsResult, fnType, results)
 }
 
-// convertArgsToJS converts Go function arguments to JavaScript values.
+// convertArgsToJS converts Go function arguments to JavaScript values. The caller must free the
+// values, also those before an argument that can not be converted.
 func convertArgsToJS(
 	ctx *Context,
 	fnType reflect.Type,
@@ -806,9 +816,10 @@ func convertArgsToJS(
 
 	jsArgs := make([]*Value, 0, expectedArgsCount)
 
-	convertArg := func(argValue any, argIndex int) error {
-		jsArg, convErr := ToJsValue(ctx, argValue)
+	convertArg := func(arg reflect.Value, argIndex int) error {
+		jsArg, convErr := reflectedToJs(ctx, arg)
 		if convErr != nil {
+			argValue := arg.Interface()
 			results[len(results)-1] = reflect.ValueOf(
 				fmt.Errorf(
 					"failed to convert go function argument at index %d '%T=%v' to JS: %w",
@@ -830,23 +841,23 @@ func convertArgsToJS(
 
 		// Convert fixed arguments
 		for i := range numFixedArgs {
-			if err := convertArg(args[i].Interface(), i); err != nil {
-				return nil, err
+			if err := convertArg(args[i], i); err != nil {
+				return jsArgs, err
 			}
 		}
 
 		// Convert variadic arguments
 		for i := range variadicSlice.Len() {
 			elem := variadicSlice.Index(i)
-			if err := convertArg(elem.Interface(), numFixedArgs+i); err != nil {
-				return nil, err
+			if err := convertArg(elem, numFixedArgs+i); err != nil {
+				return jsArgs, err
 			}
 		}
 	} else {
 		// Convert all arguments directly
 		for i, arg := range args {
-			if err := convertArg(arg.Interface(), i); err != nil {
-				return nil, err
+			if err := convertArg(arg, i); err != nil {
+				return jsArgs, err
 			}
 		}
 	}
@@ -867,6 +878,12 @@ func handleJsFunctionResult(
 		if numOut == 2 {
 			results[1] = reflect.Zero(fnType.Out(1))
 		}
+
+		return results
+	}
+
+	if goResult, ok := simpleResult(jsResult, fnType.Out(0)); ok {
+		results[0] = reflect.ValueOf(goResult)
 
 		return results
 	}
@@ -898,6 +915,17 @@ func handleJsFunctionResult(
 	}
 
 	return results
+}
+
+// simpleResult converts a value that needs no tracker. It returns false for all others, and when the
+// runtime has failed.
+func simpleResult(v *Value, target reflect.Type) (value any, ok bool) {
+	var err error
+
+	defer func() { ok = ok && err == nil }()
+	defer recoverFailure(nil, &err)
+
+	return v.simpleGoValue(target)
 }
 
 // jsStringToGo handles string to various type conversions.

@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime"
 	"time"
+	"unsafe"
 )
 
 // Context represents a QuickJS execution context with associated runtime.
@@ -22,7 +23,7 @@ type Context struct {
 }
 
 func (c *Context) Call(name string, args ...uint64) *Value {
-	return c.NewValue(c.runtime.Call(name, args...))
+	return c.newValue(c.runtime.call(name, args...))
 }
 
 // CallUnPack delegates function calls and unpacks the result.
@@ -40,17 +41,17 @@ func (c *Context) FreeJsValue(val uint64) {
 	c.runtime.FreeJsValue(val)
 }
 
-// Malloc allocates memory in the WASM runtime.
+// Malloc allocates memory in the runtime.
 func (c *Context) Malloc(size uint64) uint64 {
 	return c.runtime.Malloc(size)
 }
 
-// MemRead reads bytes from WASM memory at the given address.
+// MemRead reads bytes from the memory of the runtime at the given address.
 func (c *Context) MemRead(addr uint32, size uint64) []byte {
 	return c.runtime.mem.MustRead(addr, size)
 }
 
-// MemWrite writes bytes to WASM memory at the given address.
+// MemWrite writes bytes to the memory of the runtime at the given address.
 func (c *Context) MemWrite(addr uint32, b []byte) {
 	c.runtime.mem.MustWrite(addr, b)
 }
@@ -141,12 +142,12 @@ func (c *Context) NewUninitialized() *Value {
 
 // NewNull creates a new null JavaScript value.
 func (c *Context) NewNull() *Value {
-	return c.NewValue(NewHandle(c.runtime, rawNull))
+	return c.newValue(rawNull)
 }
 
 // NewUndefined creates a new undefined JavaScript value.
 func (c *Context) NewUndefined() *Value {
-	return c.NewValue(NewHandle(c.runtime, rawUndefined))
+	return c.newValue(rawUndefined)
 }
 
 // NewDate creates a new JavaScript Date object from the given time.
@@ -156,27 +157,22 @@ func (c *Context) NewDate(t *time.Time) *Value {
 
 // NewBool creates a new JavaScript boolean value.
 func (c *Context) NewBool(b bool) *Value {
-	boolVal := uint64(0)
-	if b {
-		boolVal = 1
-	}
-
-	return c.createWith("QJS_NewBool", c.Raw(), boolVal)
+	return c.createSimple(rawBool(b))
 }
 
 // NewUint32 creates a new JavaScript number from uint32.
 func (c *Context) NewUint32(v uint32) *Value {
-	return c.createWith("QJS_NewUint32", c.Raw(), uint64(v))
+	return c.createSimple(rawInt(int64(v)))
 }
 
 // NewInt32 creates a new JavaScript number from int32.
 func (c *Context) NewInt32(v int32) *Value {
-	return c.createWith("QJS_NewInt32", c.Raw(), uint64(v))
+	return c.createSimple(rawInt(int64(v)))
 }
 
 // NewInt64 creates a new JavaScript number from int64.
 func (c *Context) NewInt64(v int64) *Value {
-	return c.createWith("QJS_NewInt64", c.Raw(), uint64(v))
+	return c.createSimple(rawInt(v))
 }
 
 // NewBigInt64 creates a new JavaScript BigInt from int64.
@@ -191,7 +187,7 @@ func (c *Context) NewBigUint64(v uint64) *Value {
 
 // NewFloat64 creates a new JavaScript number from float64.
 func (c *Context) NewFloat64(v float64) *Value {
-	return c.createWith("QJS_NewFloat64", c.Raw(), math.Float64bits(v))
+	return c.createSimple(rawFloat(v))
 }
 
 // NewString creates a new JavaScript string value.
@@ -249,7 +245,9 @@ func (c *Context) NewAtomIndex(index int64) Atom {
 // NewArrayBuffer creates a new JavaScript ArrayBuffer with the given binary data.
 func (c *Context) NewArrayBuffer(binaryData []byte) *Value {
 	return c.create(func() uint64 {
-		return c.runtime.callWithString("QJS_NewArrayBufferCopy", 1, string(binaryData), c.Raw())
+		data := unsafe.String(unsafe.SliceData(binaryData), len(binaryData))
+
+		return c.runtime.callWithString("QJS_NewArrayBufferCopy", 1, data, c.Raw())
 	})
 }
 
@@ -345,24 +343,50 @@ func (c *Context) ThrowInternalError(format string, args ...any) *Value {
 // The arguments of the function (This.Args) are freed when Go does not use them any
 // more. Call Free to free a large argument at once.
 func (c *Context) Function(fn Function, isAsyncs ...bool) *Value {
-	isAsync := uint64(0)
+	kind := uint64(0)
 	if len(isAsyncs) > 0 && isAsyncs[0] {
-		isAsync = 1
+		kind = functionIsAsync
 	}
 
-	return c.newFunction(&goFunction{call: fn}, isAsync)
+	return c.newFunction(&goFunction{call: fn}, kind)
 }
 
 // Invoke invokes a function with given this value and arguments.
 func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (value *Value, err error) {
+	// More calls with defer would make this much slower.
 	defer recoverFailure(&value, &err)
-	defer runtime.KeepAlive(fn)
-	defer runtime.KeepAlive(this)
-	defer runtime.KeepAlive(args)
 
 	if !c.runtime.accepts(fn, this) || !c.runtime.accepts(args...) {
 		return nil, errOtherRuntime
 	}
+
+	if len(args) > maxDirectArgs {
+		return c.invokeMany(fn, this, args)
+	}
+
+	direct := [minDirectArgs + maxDirectArgs]uint64{c.Raw(), fn.Raw(), this.Raw(), uint64(len(args))}
+	for i, arg := range args {
+		direct[minDirectArgs+i] = arg.Raw() //nolint:gosec // There are not more than maxDirectArgs.
+	}
+
+	raw, exception := c.callDirect(direct[:])
+
+	runtime.KeepAlive(fn)
+	runtime.KeepAlive(this)
+	runtime.KeepAlive(args)
+
+	if exception != nil {
+		return nil, exception.takeException()
+	}
+
+	return c.checkResult(raw)
+}
+
+// invokeMany is Invoke for more than maxDirectArgs arguments.
+func (c *Context) invokeMany(fn *Value, this *Value, args []*Value) (*Value, error) {
+	defer runtime.KeepAlive(fn)
+	defer runtime.KeepAlive(this)
+	defer runtime.KeepAlive(args)
 
 	argc, argvPtr := createJsCallArgs(c, args...)
 	defer c.FreeHandle(argvPtr)
@@ -370,7 +394,28 @@ func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (value *Value, 
 	return c.callJS("QJS_Call", c.Raw(), fn.Raw(), this.Raw(), argc, argvPtr)
 }
 
-// createJsCallArgs marshals Go Value arguments to WASM memory for JavaScript calls.
+// QJS_CallDirect takes the context, the function, this, the number of arguments and then the
+// arguments, if there are not more than maxDirectArgs.
+const (
+	minDirectArgs = 4
+	maxDirectArgs = 12
+)
+
+func (c *Context) callDirect(args []uint64) (uint64, *Value) {
+	r := c.runtime
+
+	r.begin()
+	defer r.end()
+
+	raw := r.run(r.instance.image.callDirect, args...)
+	if isExceptionRaw(raw) {
+		return raw, r.exceptionHeld()
+	}
+
+	return raw, nil
+}
+
+// createJsCallArgs marshals Go Value arguments to the memory of the runtime for JavaScript calls.
 func createJsCallArgs(c *Context, args ...*Value) (uint64, uint64) {
 	var argvPtr uint64
 
@@ -378,11 +423,11 @@ func createJsCallArgs(c *Context, args ...*Value) (uint64, uint64) {
 	if argc > 0 {
 		argvBytes := make([]byte, Uint64ByteSize*argc)
 		for i, v := range args {
-			// WASM: Pack 64-bit JSValue handles in little-endian format
+			// Pack 64-bit JSValue handles in little-endian format
 			binary.LittleEndian.PutUint64(argvBytes[i*Uint64ByteSize:], v.Raw())
 		}
 
-		// WASM: Allocate and write argument array to memory
+		// Allocate and write argument array to memory
 		argvPtr = c.Malloc(uint64(len(argvBytes)))
 		c.MemWrite(uint32(argvPtr), argvBytes)
 	}

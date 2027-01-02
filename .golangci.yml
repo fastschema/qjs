@@ -58,6 +58,10 @@ linters:
           - gocognit
           - gocyclo
         path: common.go
+      # These errors only become numbers for scripts.
+      - linters:
+          - wrapcheck
+        path: files.go
     paths:
       - examples$
       - _test\.go

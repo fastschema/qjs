@@ -30,19 +30,17 @@ var (
 	ErrMissingBufferProperty   = errors.New("invalid TypedArray: missing buffer property")
 	ErrRuntimeClosed           = errors.New("runtime is closed")
 	ErrRuntimeUnusable         = errors.New("runtime is no longer usable")
-	ErrNilModule               = errors.New("WASM module is nil")
 	ErrNilHandle               = errors.New("handle is nil")
 	ErrChanClosed              = errors.New("channel is closed")
 	ErrChanSend                = errors.New("channel send would block: buffer full or no receiver ready")
 	ErrChanReceive             = errors.New("channel receive would block: buffer empty or no sender ready")
 	ErrChanCloseReceiveOnly    = errors.New("cannot close receive-only channel")
+	ErrUnsupportedPlatform     = errors.New("QuickJS has no machine code for this platform")
 	ErrNoFileAccess            = errors.New("no access to files, set Option.CWD, Option.FS or Option.ModuleLoader")
 )
 
 // errGoexit is the error when a Go function calls runtime.Goexit.
 var errGoexit = errors.New("the goroutine has exited")
-
-var errNilModuleConfig = errors.New("Option.ModuleConfig returned nil")
 
 // errOtherRuntime happens for example when a Go function uses a context that it has not
 // got from This.
@@ -50,6 +48,11 @@ var errOtherRuntime = errors.New("the value belongs to another runtime, use the 
 
 // errNotInitialized happens when there is too little memory or no source of random numbers.
 var errNotInitialized = errors.New("QuickJS could not be initialized")
+
+// ExitError is the error when a script calls std.exit. The runtime can only be closed after that.
+type ExitError struct{ Code int }
+
+func (e *ExitError) Error() string { return fmt.Sprintf("the script has exited with code %d", e.Code) }
 
 // jsError is a JavaScript error that was created from a Go error.
 type jsError struct {

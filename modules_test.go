@@ -14,8 +14,6 @@ import (
 	"github.com/fastschema/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/tetratelabs/wazero"
-	"github.com/tetratelabs/wazero/sys"
 )
 
 // mapLoader returns a module loader for the given modules.
@@ -267,29 +265,22 @@ func TestModuleLoader(t *testing.T) {
 	})
 }
 
-func TestModuleConfig(t *testing.T) {
-	t.Run("clock_env_and_files", func(t *testing.T) {
-		var stdout bytes.Buffer
+func TestOutputAndEnvironment(t *testing.T) {
+	var stdout, stderr bytes.Buffer
 
-		rt := newTestRuntime(t, qjs.Option{ModuleConfig: func(config wazero.ModuleConfig) wazero.ModuleConfig {
-			return config.
-				WithEnv("NAME", "value").
-				WithStdout(&stdout).
-				WithFSConfig(wazero.NewFSConfig().WithFSMount(fstest.MapFS{"a.txt": {Data: []byte("text")}}, "/")).
-				WithWalltime(func() (int64, int32) { return 86400, 0 }, sys.ClockResolution(1))
-		}})
+	rt := newTestRuntime(t, qjs.Option{Stdout: &stdout, Stderr: &stderr})
+	evalText(t, rt, "console.log('hello'); std.err.puts('error'); 1")
+	assert.Equal(t, "hello\n", stdout.String())
+	assert.Equal(t, "error", stderr.String())
 
-		assert.Equal(t, "1970-01-02T00:00:00.000Z", evalText(t, rt, "new Date().toISOString()"))
-		assert.Equal(t, "value", evalText(t, rt, "std.getenv('NAME')"))
-		assert.Equal(t, "text", evalText(t, rt, "std.loadFile('a.txt')"))
-		evalText(t, rt, "console.log('hello')")
-		assert.Equal(t, "hello\n", stdout.String())
-	})
-
-	t.Run("nil", func(t *testing.T) {
-		_, err := qjs.New(qjs.Option{ModuleConfig: func(wazero.ModuleConfig) wazero.ModuleConfig { return nil }})
-		require.ErrorContains(t, err, "ModuleConfig returned nil")
-	})
+	// Scripts do not see the environment of the process.
+	t.Setenv("NAME", "outside")
+	assert.Equal(t, "undefined 0 value 1 undefined", evalText(t, rt, `
+		const seen = [std.getenv("NAME"), Object.keys(std.getenviron()).length];
+		std.setenv("NAME", "value");
+		seen.push(std.getenv("NAME"), Object.keys(std.getenviron()).length);
+		std.unsetenv("NAME");
+		seen.concat(std.getenv("NAME")).map(String).join(" ")`))
 }
 
 type codeError struct{ code int }

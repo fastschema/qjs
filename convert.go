@@ -192,7 +192,7 @@ func (v *Value) keep() *Value {
 	defer runtime.KeepAlive(v)
 
 	if !isRefCounted(v.Raw()) {
-		return v
+		return v.context.newValue(v.Raw())
 	}
 
 	raw := v.context.runtime.call("QJS_CloneValue", v.Ctx(), v.Raw())
