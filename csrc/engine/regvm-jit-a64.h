@@ -582,6 +582,45 @@ static void jit_shadow_check(Jit *j)
 }
 #endif
 
+#ifdef JIT_STRICT
+/* a test on Linux: as on macOS, machine code can not be changed while it runs, and the other way around */
+static void jit_strict(int protect)
+{
+    register uintptr_t x0 __asm__("x0") = (uintptr_t)region_start() + REGION_ALIGNMENT - (64 << 20);
+    register uintptr_t x1 __asm__("x1") = 64 << 20;
+    register uintptr_t x2 __asm__("x2") = protect ? 5 : 3;
+    register uintptr_t x8 __asm__("x8") = 226; /* mprotect */
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    if (x0)
+        abort();
+}
+#endif
+
+/* asks for the functions of the system that machine code needs */
+static void jit_system(void)
+{
+    STATE->code_protect = (void (*)(int))(uintptr_t)host(HOST_CODE_FUNCTION, CODE_PROTECT, 0, 0, 0);
+#ifdef JIT_STRICT
+    STATE->code_protect = jit_strict;
+#endif
+    STATE->code_flush = host(HOST_CODE_FUNCTION, CODE_FLUSH, 0, 0, 0);
+}
+/* Machine code can only change between these two, and can not run there. */
+static void jit_unlock(void)
+{
+    if (STATE->code_protect) {
+        STATE->code_protect(0);
+        STATE->code_writing = true;
+    }
+}
+static void jit_lock(void)
+{
+    if (STATE->code_protect) {
+        STATE->code_writing = false;
+        STATE->code_protect(1);
+    }
+}
+
 /* The processor can have read instructions before they were written. This thread runs the new ones
    after this, and another one after the isb in entry.S. */
 static void e_flush(Jit *j, uint32_t from, uint32_t size)
@@ -589,6 +628,13 @@ static void e_flush(Jit *j, uint32_t from, uint32_t size)
     uintptr_t a = (uintptr_t)JIT_AT(j, from), end = a + size, p;
     uint64_t ctr;
     int line;
+    if (STATE->code_flush) {
+        if (STATE->code_flush == FLUSH_IN_GO)
+            host(HOST_FLUSH_CODE, a, size, 0, 0);
+        else
+            ((void (*)(void *, size_t))STATE->code_flush)((void *)a, size);
+        return;
+    }
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     line = 4 << (ctr >> 16 & 15);
     for (p = a & -(uintptr_t)line; p < end; p += line)

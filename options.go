@@ -70,7 +70,7 @@ type Option struct {
 	MaxExecutionTime int
 	GCThreshold      int
 	// DisableJIT switches off the just-in-time compiler, which translates functions and loops that
-	// run often to machine code. It only exists for amd64 and for Linux on arm64. Scripts have the
+	// run often to machine code. It only exists for amd64 and arm64. Scripts have the
 	// same results without it. It needs memory that is not part of MemoryLimit, at most 112 MiB, and
 	// that can be written and executed. If the system does not allow such memory, scripts run
 	// without the compiler.

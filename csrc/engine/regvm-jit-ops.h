@@ -7989,6 +7989,7 @@ static void jit_hints(Jit *j, JSValue *F)
 static uint32_t jit_entry(Jit *j, JSValue *F, uint32_t pc)
 {
     JFunc *f = jit_func_of(j, ((RVHeader *)F)->rf);
+    uint32_t at;
     if (!f)
         return 0;
     if (f->gen[pc])
@@ -7996,7 +7997,10 @@ static uint32_t jit_entry(Jit *j, JSValue *F, uint32_t pc)
     jit_func(j, f);
     jit_state(j, NULL);
     jit_hints(j, F);
-    return jit_compile(j, pc, 0, S_NEXT, 0, TRUE);
+    jit_unlock();
+    at = jit_compile(j, pc, 0, S_NEXT, 0, TRUE);
+    jit_lock();
+    return at;
 }
 
 /* There is no memory for the code at the stub s: the loop goes on there. This stores the registers
@@ -8089,9 +8093,11 @@ static uint64_t jit_stub(Jit *j, uint32_t id, JSValue *F, uint64_t *save)
 #ifdef JIT_STATS
         j->stubbed[s.f->ops[s.pc]]++;
 #endif
+        jit_unlock();
         addr = jit_compile(j, s.pc, s.depth, s.kind, s.d,
                            s.depth == 0 && s.kind == S_NEXT && !s.inside && jit_label(j, s.pc, TRUE));
         if (!addr) {
+            jit_lock();
             j->stubs[id].tries++;
             return jit_to_loop(j, &s, F, save);
         }
@@ -8105,6 +8111,7 @@ static uint64_t jit_stub(Jit *j, uint32_t id, JSValue *F, uint64_t *save)
         j->p = JIT_AT(j, s.at);
         e_jmp_to(j, addr);
         e_flush(j, s.at, 4);
+        jit_lock();
         j->p = p;
     }
 #ifdef JIT_SHADOW
@@ -8152,10 +8159,13 @@ static Jit *jit_make(JSContext *ctx)
     o.fast_array = 0;
     o.is_std_array_prototype = 1;
     jit_layout.std_proto = get_u32(q);
+    jit_system();
+    jit_unlock();
     jit_thunks(j);
     jit_free_thunk(j);
     j->used = j->p - j->buf;
     e_flush(j, 0, j->used);
+    jit_lock();
 #ifdef JIT_STATS
     if (jit_num(real_env("JSAY"), 0) > 1) {
         char b[60];

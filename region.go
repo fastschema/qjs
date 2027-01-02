@@ -9,9 +9,17 @@ type region struct {
 	data []byte
 	// reserved is what must be released. It can be larger than data.
 	reserved []byte
+	// code is the memory for machine code if it is not a part of data, see code_darwin_arm64.go.
+	code []byte
 }
 
-func (r *region) release() { unmap(r.reserved) }
+func (r *region) release() {
+	unmap(r.reserved)
+
+	if r.code != nil {
+		unmap(r.code)
+	}
+}
 
 // hugePage is the size of a huge page.
 const hugePage = 2 << 20

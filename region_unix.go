@@ -21,8 +21,10 @@ func preciseTime() time.Duration { return time.Since(processStart) }
 
 // mapAddress maps memory at the address if it is free, or else at another one.
 func mapAddress(address uintptr, size, protection int) ([]byte, error) {
-	const flags = syscall.MAP_PRIVATE | syscall.MAP_ANON | mapNoReserve
+	return mapMemory(address, size, protection, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
+}
 
+func mapMemory(address uintptr, size, protection int, flags uintptr) ([]byte, error) {
 	result, _, failure := syscall.Syscall6(
 		mmapCall, address, uintptr(size), uintptr(protection), flags, ^uintptr(0), 0)
 	if failure != 0 {
@@ -53,11 +55,6 @@ func reserveAddress(address uintptr, size int) ([]byte, error) {
 
 func (r *region) commit(start, end int) error { return protect(r.data[start:end], protReadWrite) }
 
-// commitCode is like commit, but the memory can also be executed.
-func (r *region) commitCode(start, end int) error {
-	return protect(r.data[start:end], protReadWrite|syscall.PROT_EXEC)
-}
-
 // mapCode returns a copy of the code that can be executed. Prepare can change it before.
 func mapCode(code []byte, prepare func([]byte)) ([]byte, error) {
 	memory, err := mapAddress(0, len(code), protReadWrite)
@@ -76,5 +73,8 @@ func mapCode(code []byte, prepare func([]byte)) ([]byte, error) {
 
 	return memory, nil
 }
+
+// flushCode is only needed on Windows.
+func flushCode(_, _ uintptr) {}
 
 func systemErrorNumber(error) int64 { return 0 }

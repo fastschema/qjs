@@ -32,9 +32,12 @@ static uint32_t jit_any_make(Jit *j, JSValue *F)
     for (i = 2 + rf->arg_count; i < rf->fofs; i++)
         j->v[i] = (JV){ .type = T_UNDEF, .kind = K_IMM, .flags = JF_DIRTY };
     jit_hints(j, F);
+    jit_unlock();
     at = jit_compile(j, 0, 0, S_NEXT, 0, TRUE);
-    if (!at || !jit_ready(j))
+    if (!at || !jit_ready(j)) {
+        jit_lock();
         return at;
+    }
     p = j->p;
     e_store(j, 1, JR_F, JR_A1, hb + offsetof(RVHeader, caller));
     e_ptr(j, JR_X, rf);
@@ -55,6 +58,7 @@ static uint32_t jit_any_make(Jit *j, JSValue *F)
     e_lea(j, 1, JR_F, JR_A1, hb);
     e_jmp_to(j, at);
     e_flush(j, p - j->buf, j->p - p);
+    jit_lock();
     rf->any = (uintptr_t)p;
     return at;
 }
