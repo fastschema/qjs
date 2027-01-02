@@ -49,9 +49,9 @@ JavaScript engines for Go, measured in January 2027 with the same program. Engin
 | Engine | cgo | JIT | V8 benchmark suite 7 (higher is better) | Process 2 KB of JSON | Call a Go function | Clean runtime with a loaded library | Go version |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **QJS** | no | yes | **30,800** | **15 µs** | 0.2 µs | **90 µs** | **1.22** |
-| **QJS** with `DisableJIT` | no | no | 4,000 | 20 µs | 0.2 µs | **75 µs** | **1.22** |
-| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 with its experimental JIT | no | yes | 17,900 | 24 µs | 0.17 µs | 1,100 µs | 1.25 |
-| go-quickjs v0.50.1 | no | no | 4,600 | 23 µs | 0.15 µs | 790 µs | 1.25 |
+| **QJS** | no | no | 4,000 | 20 µs | 0.2 µs | **75 µs** | **1.22** |
+| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 | no | yes | 17,900 | 24 µs | 0.17 µs | 1,100 µs | 1.25 |
+| [go-quickjs](https://github.com/go-quickjs/go-quickjs) v0.50.1 | no | no | 4,600 | 23 µs | 0.15 µs | 790 µs | 1.25 |
 | [ekuma](https://github.com/hajimehoshi/ekuma) v0.6.1 | no | no | 5,200 | 44 µs | 0.06 µs | 1,300 µs | 1.27 |
 | [beastjs](https://github.com/liustack/beastjs) v0.36.6 | no | no | 3,600 | 30 µs | 0.17 µs | 2,500 µs | 1.26 |
 | [moejs](https://github.com/MoeForge/moejs) v0.1.1 | no | no | 3,100 | 30 µs | **0.04 µs** | 290 µs | 1.25 |
@@ -59,13 +59,13 @@ JavaScript engines for Go, measured in January 2027 with the same program. Engin
 | [goja](https://github.com/dop251/goja) | no | no | 600 | 120 µs | 0.1 µs | 670 µs | 1.26 |
 | [sobek](https://github.com/grafana/sobek) | no | no | 420 | 155 µs | 0.1 µs | 880 µs | 1.26 |
 | [v8go](https://github.com/tommie/v8go) v0.46.0 | yes | yes | 71,000 | 23 µs | 1.2 µs | 5,700 µs | 1.19 |
-| v8go v0.46.0 with `--jitless` | yes | no | 4,700 | 25 µs | 0.75 µs | 5,600 µs | 1.19 |
+| [v8go](https://github.com/tommie/v8go) v0.46.0 | yes | no | 4,700 | 25 µs | 0.75 µs | 5,600 µs | 1.19 |
 | [quickjs-go](https://github.com/buke/quickjs-go) v0.7.8 | yes | no | 1,700 | 120 µs | 7.4 µs | 1,200 µs | 1.21 |
 
 - *Clean runtime with a loaded library* is the time to create a runtime, to run a library of 400 functions and classes, and to call one small function. QJS copies the memory of an earlier runtime when it has run the same code often enough, and the result does not depend on the time or on random numbers. The other engines run the library each time.
 - The results are rounded, and can change by about 15% between two runs. Small differences say nothing.
-- QJS has no just-in-time compiler on arm64 with macOS or Windows and on ARM with 32 bits. The line with `DisableJIT` shows about what to expect there, compared with the other engines.
-- The JIT of go-quickjs needs the build tag `quickjs_jit` and the option `WithJIT()`.
+- Engines with a just-in-time compiler (JIT) have two lines. QJS and v8go use it by default, and were also measured with `DisableJIT` and `--jitless`. The JIT of go-quickjs is experimental, and needs the build tag `quickjs_jit` and the option `WithJIT()`.
+- QJS has no JIT on arm64 with macOS or Windows and on ARM with 32 bits. Compare its line without JIT with the other engines there.
 
 QJS is the fastest engine without cgo in this table for calculations, JSON and clean runtimes. Scripts that mostly call small Go functions are faster with moejs, ekuma, goja or sobek. V8 is more than twice as fast for long calculations, but it needs cgo, and calls between Go and JavaScript and new runtimes take longer.
 
