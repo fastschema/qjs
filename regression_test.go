@@ -305,3 +305,21 @@ func TestContinueKeepsIterationsApart(t *testing.T) {
 		assert.Equal(t, want, evalText(t, rt, "{ const fs = []; "+script+" fs.map(f => f()).join() }"), script)
 	}
 }
+
+func TestFilesOfCWD(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sub", "b.txt"), []byte("b"), 0o600))
+
+	rt := newTestRuntime(t, qjs.Option{CWD: dir})
+	value, err := rt.Eval("files.js", qjs.Code(`[
+		std.loadFile("a.txt"), std.loadFile("/sub/b.txt"), std.loadFile("sub/../a.txt"), std.loadFile("../a.txt"),
+		os.mkdir("new"), os.rename("a.txt", "new/c.txt"), std.loadFile("new/c.txt"), os.stat("a.txt")[1] !== 0,
+		os.remove("new/c.txt"), os.remove("new"), os.readdir("sub")[0].sort().join(" "),
+	].join()`))
+	require.NoError(t, err)
+	defer value.Free()
+
+	assert.Equal(t, "a,b,a,,0,0,a,true,0,0,. .. b.txt", value.String())
+}
